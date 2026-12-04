@@ -1,0 +1,13 @@
+[ {
+  "ssid" : "RIT",
+  "bssid" : "30:CB:C7:0E:7A:D0",
+  "expectedEncryption" : "OPEN",
+  "allowMeshSiblings" : true,
+  "trustedOuis" : [ "B4:A2:5C", "30:CB:C7" ]
+}, {
+  "ssid" : "Tharun's F16",
+  "bssid" : "D6:28:EB:E8:C5:0D",
+  "expectedEncryption" : "SECURED",
+  "allowMeshSiblings" : false,
+  "trustedOuis" : [ ]
+} ]

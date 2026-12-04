@@ -1,0 +1,15 @@
+target/
+bin/
+.git/
+.github/
+.settings/
+.classpath
+.project
+docs/
+firmware/
+demo/
+*.cmd
+*.log
+.env
+dns_lab_network_backup.json
+rogueeye_cached_policy.json

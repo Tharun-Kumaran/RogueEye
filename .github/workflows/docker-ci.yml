@@ -1,0 +1,17 @@
+name: Docker Build & Compose Validation
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  docker-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate docker-compose.yml
+        run: docker compose config -q
+      - name: Build RogueEye Docker Image
+        run: docker build -t rogueeye-server:ci .

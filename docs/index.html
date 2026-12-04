@@ -1,0 +1,752 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>RogueEye — Wi-Fi BSSID Security Control Center</title>
+<style>
+  :root {
+    --bg-app: #0b0f17;
+    --bg-surface: #121824;
+    --bg-subtle: #182030;
+    --bg-nav: #0e131e;
+    --bg-nav-active: #1e293b;
+    --border: #232d40;
+    --text: #f1f5f9;
+    --text-muted: #94a3b8;
+    --brand: #3b82f6;
+    --ok: #10b981;
+    --warn: #f59e0b;
+    --danger: #ef4444;
+    --mono: 'Consolas', 'Cascadia Code', ui-monospace, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, sans-serif;
+  }
+  [data-theme="light"] {
+    --bg-app: #f4f6fa;
+    --bg-surface: #ffffff;
+    --bg-subtle: #eef2f7;
+    --bg-nav: #ffffff;
+    --bg-nav-active: #e2e8f0;
+    --border: #d8e0ec;
+    --text: #0f172a;
+    --text-muted: #475569;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: var(--sans);
+    background: var(--bg-app);
+    color: var(--text);
+    min-height: 100vh;
+    font-size: 14px;
+    line-height: 1.45;
+  }
+  /* Topbar */
+  .topbar {
+    position: sticky; top: 0; z-index: 50;
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 12px; padding: 12px 20px;
+    background: var(--bg-nav); border-bottom: 1px solid var(--border);
+  }
+  .brand { display: flex; align-items: baseline; gap: 10px; }
+  .brand-name { font-size: 18px; font-weight: 800; letter-spacing: -.02em; color: var(--text); }
+  .brand-sub { font-size: 12px; color: var(--text-muted); font-weight: 500; }
+  .nav {
+    display: flex; flex-wrap: wrap; gap: 4px;
+    background: var(--bg-subtle); padding: 4px; border-radius: 10px; border: 1px solid var(--border);
+  }
+  .nav-btn {
+    background: transparent; border: none; color: var(--text-muted);
+    padding: 7px 13px; border-radius: 7px; font-size: 13px; font-weight: 600; cursor: pointer;
+    transition: background .15s, color .15s;
+  }
+  .nav-btn:hover { color: var(--text); }
+  .nav-btn.active { background: var(--bg-nav-active); color: var(--text); }
+  .status-pills { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 5px 10px; border-radius: 999px; font-size: 12px; font-weight: 600;
+    background: var(--bg-subtle); border: 1px solid var(--border); color: var(--text-muted);
+  }
+  .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+  .dot-ok { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+  .dot-warn { background: var(--warn); }
+  .dot-danger { background: var(--danger); box-shadow: 0 0 8px var(--danger); }
+
+  /* Layout */
+  .container { max-width: 1380px; margin: 0 auto; padding: 18px 20px 32px; }
+  .view { display: none; }
+  .view.active { display: block; }
+  .grid-2 { display: grid; grid-template-columns: 1.55fr 1fr; gap: 16px; margin-bottom: 16px; }
+  .grid-charts { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 16px; }
+  @media (max-width: 960px) {
+    .grid-2, .grid-charts { grid-template-columns: 1fr; }
+  }
+
+  /* Cards */
+  .card {
+    background: var(--bg-surface); border: 1px solid var(--border);
+    border-radius: 12px; padding: 16px 18px; position: relative; overflow: hidden;
+  }
+  .card-accent {
+    position: absolute; left: 0; top: 0; bottom: 0; width: 4px; background: var(--ok);
+  }
+  .eyebrow {
+    font-size: 11px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase;
+    color: var(--text-muted);
+  }
+  .section-title { font-size: 16px; font-weight: 700; margin-bottom: 4px; }
+  .muted { color: var(--text-muted); font-size: 13px; }
+  .mono { font-family: var(--mono); font-size: 12.5px; }
+  .hero-ssid { font-size: 24px; font-weight: 800; margin: 6px 0 4px; letter-spacing: -.01em; }
+  .kpi-num { font-size: 34px; font-weight: 800; line-height: 1.1; }
+
+  /* Tags & Buttons */
+  .tag {
+    display: inline-block; padding: 3px 9px; border-radius: 999px;
+    font-size: 11px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase;
+  }
+  .tag-ok { background: rgba(16,185,129,.16); color: #34d399; border: 1px solid rgba(16,185,129,.35); }
+  .tag-danger { background: rgba(239,68,68,.16); color: #f87171; border: 1px solid rgba(239,68,68,.35); }
+  .tag-warn { background: rgba(245,158,11,.16); color: #fbbf24; border: 1px solid rgba(245,158,11,.35); }
+  .tag-neutral { background: var(--bg-subtle); color: var(--text-muted); border: 1px solid var(--border); }
+
+  .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+  .btn {
+    padding: 8px 13px; border-radius: 8px; font-size: 13px; font-weight: 600; cursor: pointer;
+    border: 1px solid var(--border); background: var(--bg-subtle); color: var(--text);
+    transition: opacity .15s, border-color .15s;
+  }
+  .btn:hover { opacity: .9; border-color: var(--text-muted); }
+  .btn-brand { background: var(--brand); border-color: var(--brand); color: #fff; }
+  .btn-active { background: rgba(16,185,129,.16); border-color: rgba(16,185,129,.45); color: #34d399; }
+  .btn-danger { background: rgba(239,68,68,.14); border-color: rgba(239,68,68,.4); color: #f87171; }
+  .btn-sm { padding: 5px 10px; font-size: 12px; }
+
+  /* Collision Monitor Grid */
+  .collision-grid {
+    display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px 16px; margin-top: 10px;
+  }
+  @media (max-width: 900px) { .collision-grid { grid-template-columns: repeat(2, 1fr); } }
+  .kv-label { font-size: 11px; color: var(--text-muted); text-transform: uppercase; letter-spacing: .05em; }
+  .kv-val { font-family: var(--mono); font-size: 12.5px; margin-top: 2px; word-break: break-all; }
+
+  /* Tables */
+  .table-wrap { overflow-x: auto; margin-top: 10px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th {
+    text-align: left; padding: 9px 10px; font-size: 11px; text-transform: uppercase;
+    letter-spacing: .05em; color: var(--text-muted); border-bottom: 1px solid var(--border);
+  }
+  td { padding: 9px 10px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+  tr:hover td { background: rgba(59,130,246,.05); }
+  tr.selected td { background: rgba(59,130,246,.12); }
+
+  /* Signal Bars */
+  .sig { display: inline-flex; align-items: flex-end; gap: 2px; margin-right: 6px; height: 13px; }
+  .sig span { width: 3px; border-radius: 1px; background: var(--border); }
+  .sig span.on-ok { background: var(--ok); }
+  .sig span.on-warn { background: var(--warn); }
+  .sig span.on-danger { background: var(--danger); }
+
+  /* Incident Log */
+  .events-list { display: flex; flex-direction: column; gap: 8px; max-height: 430px; overflow-y: auto; margin-top: 10px; }
+  .event-card {
+    background: var(--bg-subtle); border: 1px solid var(--border); border-left: 3px solid var(--danger);
+    border-radius: 8px; padding: 9px 12px;
+  }
+  .event-card.prevented { border-left-color: var(--brand); }
+  .event-type { font-size: 12px; font-weight: 700; color: #f87171; }
+  .event-card.prevented .event-type { color: #60a5fa; }
+
+  /* Forms & Console */
+  .form-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+  input, select {
+    background: var(--bg-app); color: var(--text); border: 1px solid var(--border);
+    border-radius: 8px; padding: 8px 10px; font-size: 13px; font-family: inherit;
+  }
+  .console {
+    background: #070a10; color: #cbd5e1; border: 1px solid var(--border); border-radius: 10px;
+    padding: 14px; font-family: var(--mono); font-size: 12px; height: 390px; overflow-y: auto;
+    white-space: pre-wrap; margin-top: 10px;
+  }
+  canvas { width: 100% !important; height: 240px !important; display: block; margin-top: 8px; }
+  .toast {
+    position: fixed; bottom: 20px; right: 20px; z-index: 99;
+    background: var(--bg-surface); border: 1px solid var(--brand); color: var(--text);
+    padding: 11px 16px; border-radius: 10px; font-size: 13px; font-weight: 600;
+    box-shadow: 0 10px 30px rgba(0,0,0,.4); display: none;
+  }
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">
+    <span class="brand-name">RogueEye</span>
+    <span class="brand-sub">Wi-Fi BSSID Security Control Center</span>
+  </div>
+
+  <nav class="nav" id="navBar">
+    <button class="nav-btn active" data-view="monitor">Monitor</button>
+    <button class="nav-btn" data-view="devices">Devices</button>
+    <button class="nav-btn" data-view="trusted">Trusted Networks</button>
+    <button class="nav-btn" data-view="analytics">Analytics</button>
+    <button class="nav-btn" data-view="serial">ESP32 Serial</button>
+  </nav>
+
+  <div class="status-pills">
+    <span class="pill"><span class="dot dot-ok" id="dotEsp"></span><span id="lblEsp">ESP32-S3 (COM5)</span></span>
+    <span class="pill"><span class="dot dot-ok"></span>MySQL Active</span>
+    <button class="btn btn-sm" onclick="toggleTheme()" id="btnTheme">Light</button>
+  </div>
+</header>
+
+<main class="container">
+
+  <!-- VIEW 1: MONITOR -->
+  <section class="view active" id="view-monitor">
+    <div class="grid-2">
+      <!-- Host Hero Card -->
+      <div class="card" style="padding-left:22px">
+        <div class="card-accent" id="hostAccent"></div>
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+          <span class="eyebrow">THIS LAPTOP'S WI-FI INTERFACE</span>
+          <span class="tag tag-ok" id="hostTag">TRUSTED BSSID</span>
+        </div>
+        <div class="hero-ssid" id="hostSsid">ROGUEEYE_LAB</div>
+        <div class="mono" id="hostMeta">BSSID DC:DA:0C:11:22:35 &middot; 2.4 GHz Ch 6 &middot; -42 dBm (92%) &middot; WPA2-Personal</div>
+        <div class="muted" id="hostCopy" style="margin-top:4px">Connected hardware BSSID matches your trusted network list.</div>
+
+        <div class="actions">
+          <button class="btn btn-brand" onclick="trustCurrentHost()">Trust current Wi-Fi</button>
+          <button class="btn btn-active" id="btnGuard" onclick="toggleGuard()">Auto-disconnect: On</button>
+          <button class="btn" onclick="runAirspaceScan()">Scan airspace</button>
+          <button class="btn btn-danger" onclick="disconnectHostNow()">Disconnect This PC</button>
+        </div>
+      </div>
+
+      <!-- Summary KPI Card -->
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center">
+          <span class="eyebrow">DATABASE SUMMARY</span>
+          <span class="mono muted" id="lblUpdated">Updated just now</span>
+        </div>
+        <div style="display:flex;align-items:baseline;gap:10px;margin:10px 0 4px">
+          <span class="kpi-num" id="kpiTotal">7,784</span>
+          <span class="muted">observations stored</span>
+        </div>
+        <div class="mono muted" id="kpiBreak">162 unique APs &middot; 4 Evil Twin alerts &middot; 2 prevented</div>
+        <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:14px">
+          <div style="background:var(--bg-subtle);padding:10px;border-radius:8px;border:1px solid var(--border)">
+            <div class="kv-label">Trusted</div>
+            <div style="font-size:18px;font-weight:800;color:#34d399" id="kpiTrusted">5,214</div>
+          </div>
+          <div style="background:var(--bg-subtle);padding:10px;border-radius:8px;border:1px solid var(--border)">
+            <div class="kv-label">Evil Twin</div>
+            <div style="font-size:18px;font-weight:800;color:#f87171" id="kpiEvil">4</div>
+          </div>
+          <div style="background:var(--bg-subtle);padding:10px;border-radius:8px;border:1px solid var(--border)">
+            <div class="kv-label">Prevented</div>
+            <div style="font-size:18px;font-weight:800;color:#60a5fa" id="kpiPrevented">2</div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Evil Twin Collision Status Panel -->
+    <div class="card" style="margin-bottom:16px">
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+        <span class="eyebrow">EVIL TWIN COLLISION &amp; PROTECTION MONITOR</span>
+        <span class="tag tag-danger" id="colPriority">CRITICAL</span>
+      </div>
+      <div class="collision-grid">
+        <div><div class="kv-label">SSID Collision</div><div class="kv-val" id="colSsid">ROGUEEYE_LAB (COLLISION DETECTED)</div></div>
+        <div><div class="kv-label">Trusted AP BSSID</div><div class="kv-val" id="colTrusted">DC:DA:0C:11:22:35</div></div>
+        <div><div class="kv-label">Newly Detected BSSID</div><div class="kv-val" style="color:#f87171" id="colRogue">D6:28:EB:E8:C5:0D</div></div>
+        <div><div class="kv-label">Encryption</div><div class="kv-val" id="colEnc">Observed: WPA2 | Expected: SECURED</div></div>
+        <div><div class="kv-label">Connected Endpoint</div><div class="kv-val" id="colEndpoint">WIN-CONTROLLER -> ROGUEEYE_LAB [DC:DA:0C:11:22:35]</div></div>
+        <div><div class="kv-label">Detection Timestamp</div><div class="kv-val" id="colTime">22:18:42</div></div>
+        <div style="grid-column:span 2"><div class="kv-label">Auto-Disconnect Status</div><div class="kv-val" id="colStatus">Active Guard ARMED — Instant Evil Twin disconnect enabled</div></div>
+      </div>
+    </div>
+
+    <!-- Live Observations & Incident Log -->
+    <div class="grid-2" style="margin-bottom:0">
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
+          <div>
+            <div class="section-title">Live Wi-Fi Airspace Observations</div>
+            <div class="muted">Real-time 2.4 GHz ESP32-S3 &amp; host adapter telemetry</div>
+          </div>
+          <button class="btn btn-sm" onclick="lockSelectedObservation()">Lock selected as trusted</button>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Time</th><th>SSID</th><th>BSSID</th><th>Signal</th><th>Ch</th><th>Source</th><th>Classification</th></tr>
+            </thead>
+            <tbody id="obsBody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="section-title">Incident &amp; Prevention Log</div>
+        <div class="muted">Recorded BSSID mismatches and host disconnects</div>
+        <div class="events-list" id="eventsList"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- VIEW 2: DEVICES -->
+  <section class="view" id="view-devices">
+    <div class="card" style="margin-bottom:16px">
+      <span class="eyebrow">EASY CONNECT LINK (WINDOWS LAPTOPS &amp; MOBILE PHONES)</span>
+      <p class="muted" style="margin:6px 0 10px">Open this link in any browser on another Windows laptop or mobile phone on the same Wi-Fi. Windows laptops get a 1-click launcher (no Java needed), and mobile phones connect with 1 tap.</p>
+      <div class="form-row" style="margin-top:0">
+        <input type="text" id="txtConnectUrl" value="http://10.117.120.184:8080/connect" readonly style="min-width:320px;flex:1;font-family:var(--mono)">
+        <button class="btn btn-brand" onclick="copyConnectLink()">Copy Connect Link</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="section-title">Protected Fleet Devices</div>
+      <div class="muted mono" id="fleetSummary">Policy v3 &middot; Controller + 2 remote device(s) online</div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Device</th><th>IP Address</th><th>Status</th><th>Connected SSID</th><th>Connected BSSID</th><th>Policy</th><th>Last Action</th><th>Control</th></tr>
+          </thead>
+          <tbody id="fleetBody"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- VIEW 3: TRUSTED NETWORKS -->
+  <section class="view" id="view-trusted">
+    <div class="card">
+      <div class="section-title">Trusted Access Point Fingerprints</div>
+      <p class="muted" style="margin-bottom:12px">When an SSID is listed here, any access point broadcasting that same SSID from an unlisted BSSID is classified as a potential Evil Twin. With Auto-disconnect enabled, Windows immediately drops untrusted BSSIDs.</p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Protected SSID</th><th>Authorized BSSID</th><th>Security</th><th>Twin / Mesh Scope</th><th>Action</th></tr>
+          </thead>
+          <tbody id="trustedBody"></tbody>
+        </table>
+      </div>
+      <div class="form-row">
+        <input type="text" id="inSsid" placeholder="SSID (e.g. ROGUEEYE_LAB)">
+        <input type="text" id="inBssid" placeholder="BSSID (AA:BB:CC:DD:EE:FF)" style="font-family:var(--mono)">
+        <select id="inEnc"><option>SECURED</option><option>OPEN</option><option>ANY</option></select>
+        <select id="inScope"><option>Strict single device</option><option>Campus mesh OUI</option></select>
+        <button class="btn btn-brand" onclick="addTrustedRule()">Save trusted rule</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- VIEW 4: ANALYTICS -->
+  <section class="view" id="view-analytics">
+    <div class="grid-charts">
+      <div class="card">
+        <div class="section-title">Observation Classifications</div>
+        <canvas id="chartPie" width="520" height="240"></canvas>
+      </div>
+      <div class="card">
+        <div class="section-title">Access Points per Channel</div>
+        <canvas id="chartBar" width="520" height="240"></canvas>
+      </div>
+    </div>
+    <div class="card">
+      <div class="section-title">Recent RSSI Readings (dBm)</div>
+      <canvas id="chartLine" width="1100" height="240"></canvas>
+    </div>
+  </section>
+
+  <!-- VIEW 5: ESP32 SERIAL -->
+  <section class="view" id="view-serial">
+    <div class="card" style="margin-bottom:16px">
+      <span class="eyebrow">HTTP INGESTION &amp; USB SERIAL INTERFACE</span>
+      <div class="mono" style="margin:6px 0">http://10.117.120.184:8080/scan &nbsp;|&nbsp; COM5 (USB-Enhanced-SERIAL CH343 @ 115200 baud)</div>
+      <div class="muted" id="serialStatus">Scanning live (Scan #14) on COM5</div>
+      <div class="actions">
+        <button class="btn btn-brand" onclick="registerEspSoftAp()">Register ESP32 SoftAP as Trusted</button>
+        <button class="btn" onclick="toggleSerialPort()" id="btnSerialToggle">Release COM port</button>
+        <button class="btn" onclick="clearSerialLog()">Clear output</button>
+      </div>
+    </div>
+    <div class="card">
+      <div class="section-title">Serial Output (115200 baud)</div>
+      <div class="console" id="serialConsole"></div>
+    </div>
+  </section>
+
+</main>
+
+<div class="toast" id="toast"></div>
+
+<script>
+(function() {
+  const nowStr = () => new Date().toTimeString().slice(0, 8);
+
+  const state = {
+    guardOn: true,
+    serialConnected: true,
+    scanNum: 14,
+    policyVersion: 3,
+    selectedObsIdx: -1,
+    totalObs: 7784,
+    trustedCount: 5214,
+    evilCount: 4,
+    preventedCount: 2,
+    host: {
+      connected: true,
+      ssid: "ROGUEEYE_LAB",
+      bssid: "DC:DA:0C:11:22:35",
+      ch: 6, rssi: -42, pct: 92, auth: "WPA2-Personal",
+      verdict: "VERIFIED_SAFE"
+    },
+    trusted: [
+      { ssid: "ROGUEEYE_LAB", bssid: "DC:DA:0C:11:22:35", enc: "SECURED", scope: "Strict single device" },
+      { ssid: "RIT", bssid: "30:CB:C7:0E:7A:D0", enc: "OPEN", scope: "Mesh OUIs (B4:A2:5C, 30:CB:C7)" }
+    ],
+    observations: [
+      { time: nowStr(), ssid: "ROGUEEYE_LAB", bssid: "D6:28:EB:E8:C5:0D", rssi: -38, ch: 6, source: "REAL", cls: "WARNING - Potential Evil Twin" },
+      { time: nowStr(), ssid: "ROGUEEYE_LAB", bssid: "DC:DA:0C:11:22:35", rssi: -35, ch: 6, source: "ESP32_AP", cls: "TRUSTED - Original access point verified" },
+      { time: nowStr(), ssid: "RIT", bssid: "30:CB:C7:0E:7A:D0", rssi: -61, ch: 1, source: "REAL", cls: "TRUSTED - Verified mesh AP" },
+      { time: nowStr(), ssid: "Campus_Guest", bssid: "A4:2B:B0:44:91:12", rssi: -74, ch: 11, source: "REAL", cls: "NORMAL - Unrelated access point" },
+      { time: nowStr(), ssid: "Lab_IoT_24", bssid: "8C:AA:B5:77:09:20", rssi: -81, ch: 9, source: "REAL", cls: "NORMAL - Unrelated access point" }
+    ],
+    events: [
+      { type: "THREAT_PREVENTED_DISCONNECT", severity: "CRITICAL", ssid: "ROGUEEYE_LAB", bssid: "D6:28:EB:E8:C5:0D", msg: "Disconnected Windows Wi-Fi from untrusted BSSID D6:28:EB:E8:C5:0D and locked profile to manual.", time: nowStr() },
+      { type: "PROACTIVE_ROAM_LOCKDOWN", severity: "HIGH", ssid: "ROGUEEYE_LAB", bssid: "D6:28:EB:E8:C5:0D", msg: "Set Windows profile 'ROGUEEYE_LAB' to manual connect after detecting rogue BSSID.", time: nowStr() },
+      { type: "POTENTIAL_EVIL_TWIN", severity: "HIGH", ssid: "ROGUEEYE_LAB", bssid: "D6:28:EB:E8:C5:0D", msg: "WARNING - Potential Evil Twin (Unauthorized Hotspot MAC)!", time: nowStr() }
+    ],
+    fleet: [
+      { id: "__LOCAL__", local: true, name: "This Laptop (Controller)", ip: "10.117.120.184", verdict: "VERIFIED_SAFE", ssid: "ROGUEEYE_LAB", bssid: "DC:DA:0C:11:22:35", pol: "v3", action: "Active Guard ARMED" },
+      { id: "LAPTOP-LAB02", local: false, name: "LAPTOP-LAB02", ip: "10.117.120.191", verdict: "VERIFIED_SAFE", ssid: "ROGUEEYE_LAB", bssid: "DC:DA:0C:11:22:35", pol: "v3", action: "Synced with RogueEye Controller" },
+      { id: "MOB-Pixel8", local: false, name: "Pixel-8 (Mobile)", ip: "10.117.120.205", verdict: "VERIFIED_SAFE", ssid: "Mobile Portal", bssid: "MOBILE-WEB", pol: "v3", action: "Connected via Mobile Web Portal" }
+    ],
+    rssiHistory: [-58, -54, -49, -62, -44, -41, -38, -35, -61, -74, -42, -39, -37, -55]
+  };
+
+  function toast(msg) {
+    const t = document.getElementById("toast");
+    t.textContent = msg;
+    t.style.display = "block";
+    clearTimeout(t._timer);
+    t._timer = setTimeout(() => t.style.display = "none", 2600);
+  }
+
+  // Navigation
+  document.querySelectorAll(".nav-btn").forEach(btn => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll(".nav-btn").forEach(b => b.classList.remove("active"));
+      document.querySelectorAll(".view").forEach(v => v.classList.remove("active"));
+      btn.classList.add("active");
+      document.getElementById("view-" + btn.dataset.view).classList.add("active");
+      if (btn.dataset.view === "analytics") drawCharts();
+    });
+  });
+
+  window.toggleTheme = function() {
+    const root = document.documentElement;
+    const next = root.getAttribute("data-theme") === "dark" ? "light" : "dark";
+    root.setAttribute("data-theme", next);
+    document.getElementById("btnTheme").textContent = next === "dark" ? "Light" : "Dark";
+    drawCharts();
+  };
+
+  function signalHtml(rssi) {
+    const bars = rssi >= -55 ? 4 : (rssi >= -67 ? 3 : (rssi >= -78 ? 2 : 1));
+    const cls = rssi >= -65 ? "on-ok" : (rssi >= -78 ? "on-warn" : "on-danger");
+    const h = [4, 7, 10, 13];
+    let s = '<span class="sig">';
+    for (let i = 0; i < 4; i++) s += `<span style="height:${h[i]}px" class="${i < bars ? cls : ''}"></span>`;
+    return s + `</span><span class="mono">${rssi} dBm</span>`;
+  }
+
+  function renderAll() {
+    // Host card
+    const h = state.host;
+    const tag = document.getElementById("hostTag");
+    const accent = document.getElementById("hostAccent");
+    if (!h.connected) {
+      accent.style.background = "var(--brand)";
+      tag.className = "tag tag-ok"; tag.textContent = "DISCONNECTED";
+      document.getElementById("hostSsid").textContent = "Wi-Fi Disconnected";
+      document.getElementById("hostMeta").textContent = "Adapter idle — protected profile locked to manual connect";
+    } else {
+      accent.style.background = "var(--ok)";
+      tag.className = "tag tag-ok"; tag.textContent = "TRUSTED BSSID";
+      document.getElementById("hostSsid").textContent = h.ssid;
+      document.getElementById("hostMeta").textContent = `BSSID ${h.bssid} · 2.4 GHz Ch ${h.ch} · ${h.rssi} dBm (${h.pct}%) · ${h.auth}`;
+    }
+
+    // KPIs
+    document.getElementById("kpiTotal").textContent = state.totalObs.toLocaleString();
+    document.getElementById("kpiTrusted").textContent = state.trustedCount.toLocaleString();
+    document.getElementById("kpiEvil").textContent = state.evilCount;
+    document.getElementById("kpiPrevented").textContent = state.preventedCount;
+    document.getElementById("lblUpdated").textContent = "Updated " + nowStr();
+
+    // Observations table
+    const obsBody = document.getElementById("obsBody");
+    obsBody.innerHTML = state.observations.map((o, i) => {
+      const upper = o.cls.toUpperCase();
+      const clsTag = upper.includes("WARNING") ? '<span class="tag tag-danger">EVIL TWIN</span>'
+        : (upper.includes("TRUSTED") ? '<span class="tag tag-ok">TRUSTED</span>' : '<span class="tag tag-neutral">NORMAL</span>');
+      return `<tr class="${state.selectedObsIdx === i ? 'selected' : ''}" onclick="selectObs(${i})" style="cursor:pointer">
+        <td class="mono muted">${o.time}</td>
+        <td><strong>${o.ssid}</strong></td>
+        <td class="mono">${o.bssid}</td>
+        <td>${signalHtml(o.rssi)}</td>
+        <td class="mono">${o.ch}</td>
+        <td><span class="tag tag-neutral">${o.source}</span></td>
+        <td>${clsTag}</td>
+      </tr>`;
+    }).join("");
+
+    // Events
+    const evList = document.getElementById("eventsList");
+    evList.innerHTML = state.events.map(e => {
+      const prev = e.type.includes("PREVENTED") || e.type.includes("LOCKDOWN");
+      return `<div class="event-card ${prev ? 'prevented' : ''}">
+        <div class="event-type">${e.type.replace(/_/g, ' ')}</div>
+        <div class="mono" style="margin:2px 0">${e.ssid} &middot; ${e.bssid}</div>
+        <div class="muted">${e.msg}</div>
+        <div class="mono muted" style="font-size:11px;margin-top:4px">${e.severity} &middot; ${e.time}</div>
+      </div>`;
+    }).join("");
+
+    // Fleet
+    const fleetBody = document.getElementById("fleetBody");
+    fleetBody.innerHTML = state.fleet.map(d => {
+      const stTag = d.verdict === "VERIFIED_SAFE" ? '<span class="tag tag-ok">TRUSTED</span>'
+        : (d.verdict === "DISCONNECTED" ? '<span class="tag tag-warn">DISCONNECTED</span>'
+        : '<span class="tag tag-danger">' + d.verdict + '</span>');
+      const btnLbl = d.local ? "Disconnect Self" : (d.verdict === "DISCONNECTED" ? "Disconnected" : "Disconnect");
+      const dis = !d.local && d.verdict === "DISCONNECTED" ? "disabled" : "";
+      return `<tr>
+        <td><strong>${d.name}</strong></td>
+        <td class="mono">${d.ip}</td>
+        <td>${stTag}</td>
+        <td>${d.ssid}</td>
+        <td class="mono">${d.bssid}</td>
+        <td class="mono">${d.pol}</td>
+        <td class="muted">${d.action}</td>
+        <td><button class="btn btn-sm btn-danger" ${dis} onclick="kickFleet('${d.id}')">${btnLbl}</button></td>
+      </tr>`;
+    }).join("");
+
+    // Trusted rules
+    const tBody = document.getElementById("trustedBody");
+    tBody.innerHTML = state.trusted.map((t, i) => `<tr>
+      <td><strong>${t.ssid}</strong></td>
+      <td class="mono">${t.bssid}</td>
+      <td><span class="tag tag-neutral">${t.enc}</span></td>
+      <td class="muted">${t.scope}</td>
+      <td><button class="btn btn-sm btn-danger" onclick="removeTrusted(${i})">Remove</button></td>
+    </tr>`).join("");
+  }
+
+  window.selectObs = i => { state.selectedObsIdx = i; renderAll(); };
+
+  window.trustCurrentHost = () => {
+    if (!state.host.connected) { toast("Reconnect Wi-Fi first."); return; }
+    state.trusted = state.trusted.filter(t => t.ssid !== state.host.ssid);
+    state.trusted.unshift({ ssid: state.host.ssid, bssid: state.host.bssid, enc: "SECURED", scope: "Strict single device" });
+    state.policyVersion++;
+    toast("Trusted BSSID locked for " + state.host.ssid);
+    renderAll();
+  };
+
+  window.toggleGuard = () => {
+    state.guardOn = !state.guardOn;
+    const btn = document.getElementById("btnGuard");
+    btn.textContent = state.guardOn ? "Auto-disconnect: On" : "Auto-disconnect: Off";
+    btn.className = state.guardOn ? "btn btn-active" : "btn";
+    document.getElementById("colStatus").textContent = state.guardOn
+      ? "Active Guard ARMED — Instant Evil Twin disconnect enabled"
+      : "Active Guard PAUSED — Monitoring only";
+    toast(state.guardOn ? "Auto-disconnect armed" : "Auto-disconnect paused");
+  };
+
+  window.runAirspaceScan = () => {
+    state.totalObs += 3;
+    state.trustedCount += 2;
+    const t = nowStr();
+    state.observations.forEach(o => { o.time = t; o.rssi = Math.max(-88, Math.min(-32, o.rssi + Math.floor(Math.random()*5 - 2))); });
+    state.rssiHistory.push(state.observations[0].rssi);
+    if (state.rssiHistory.length > 18) state.rssiHistory.shift();
+    document.getElementById("colTime").textContent = t;
+    appendSerial(`[${t}] SCAN ${++state.scanNum}\n[ESP32-LOCAL-SOFTAP]\nSSID: ROGUEEYE_LAB\nBSSID: DC:DA:0C:11:22:35\nRSSI: -35 dBm\nChannel: 6\nEncryption: WPA2\n---\n[ESP32-OTA-SCAN]\nSSID: ROGUEEYE_LAB\nBSSID: D6:28:EB:E8:C5:0D\nRSSI: ${state.observations[0].rssi} dBm\nChannel: 6\nEncryption: WPA2\n---\n`);
+    renderAll();
+    toast("Airspace scan completed (5 APs)");
+  };
+
+  window.disconnectHostNow = () => {
+    state.host.connected = !state.host.connected;
+    state.fleet[0].verdict = state.host.connected ? "VERIFIED_SAFE" : "DISCONNECTED";
+    state.fleet[0].ssid = state.host.connected ? state.host.ssid : "—";
+    state.fleet[0].action = state.host.connected ? "Reconnected to Trusted AP" : "Manual disconnect executed";
+    document.getElementById("colEndpoint").textContent = state.host.connected
+      ? `WIN-CONTROLLER -> ${state.host.ssid} [${state.host.bssid}]` : "WIN-CONTROLLER (Wi-Fi Disconnected)";
+    renderAll();
+    toast(state.host.connected ? "Host Wi-Fi reconnected" : "Host Wi-Fi disconnected");
+  };
+
+  window.lockSelectedObservation = () => {
+    if (state.selectedObsIdx < 0) { toast("Select a row in the table first."); return; }
+    const o = state.observations[state.selectedObsIdx];
+    state.trusted = state.trusted.filter(t => t.ssid !== o.ssid);
+    state.trusted.unshift({ ssid: o.ssid, bssid: o.bssid, enc: "SECURED", scope: "Strict single device" });
+    o.cls = "TRUSTED - Original access point verified";
+    renderAll();
+    toast("Locked " + o.ssid + " [" + o.bssid + "] as trusted");
+  };
+
+  window.kickFleet = id => {
+    if (id === "__LOCAL__") { window.disconnectHostNow(); return; }
+    const d = state.fleet.find(x => x.id === id);
+    if (!d) return;
+    d.verdict = "DISCONNECTED";
+    d.ssid = "—";
+    d.action = "Remote DISCONNECT_WIFI executed by Controller";
+    state.preventedCount++;
+    state.events.unshift({
+      type: "CLIENT_THREAT_PREVENTED", severity: "CRITICAL", ssid: "ROGUEEYE_LAB",
+      bssid: d.bssid, msg: `[${d.name}] Remotely disconnected by RogueEye Controller.`, time: nowStr()
+    });
+    renderAll();
+    toast("Remote disconnect sent to " + d.name);
+  };
+
+  window.copyConnectLink = () => {
+    const val = document.getElementById("txtConnectUrl").value;
+    navigator.clipboard?.writeText(val);
+    toast("Connect link copied to clipboard");
+  };
+
+  window.addTrustedRule = () => {
+    const ssid = document.getElementById("inSsid").value.trim();
+    const bssid = document.getElementById("inBssid").value.trim().toUpperCase();
+    if (!ssid || !bssid) { toast("Enter both SSID and BSSID."); return; }
+    state.trusted.unshift({
+      ssid, bssid,
+      enc: document.getElementById("inEnc").value,
+      scope: document.getElementById("inScope").value
+    });
+    document.getElementById("inSsid").value = "";
+    document.getElementById("inBssid").value = "";
+    renderAll();
+    toast("Saved trusted rule for " + ssid);
+  };
+
+  window.removeTrusted = idx => {
+    state.trusted.splice(idx, 1);
+    renderAll();
+    toast("Trusted rule removed");
+  };
+
+  window.registerEspSoftAp = () => {
+    state.trusted = state.trusted.filter(t => t.ssid !== "ROGUEEYE_LAB");
+    state.trusted.unshift({ ssid: "ROGUEEYE_LAB", bssid: "DC:DA:0C:11:22:35", enc: "SECURED", scope: "Strict single device" });
+    renderAll();
+    toast("Registered ESP32-S3 SoftAP [DC:DA:0C:11:22:35] as Trusted");
+  };
+
+  window.toggleSerialPort = () => {
+    state.serialConnected = !state.serialConnected;
+    document.getElementById("btnSerialToggle").textContent = state.serialConnected ? "Release COM port" : "Connect COM5";
+    document.getElementById("lblEsp").textContent = state.serialConnected ? "ESP32-S3 (COM5)" : "ESP32 Disconnected";
+    document.getElementById("dotEsp").className = state.serialConnected ? "dot dot-ok" : "dot dot-warn";
+    document.getElementById("serialStatus").textContent = state.serialConnected ? "Scanning live on COM5" : "COM5 released";
+  };
+
+  function appendSerial(txt) {
+    const c = document.getElementById("serialConsole");
+    c.textContent += txt;
+    c.scrollTop = c.scrollHeight;
+  }
+  window.clearSerialLog = () => { document.getElementById("serialConsole").textContent = ""; };
+
+  // Pure Canvas Charts (Zero CDN latency)
+  function drawCharts() {
+    const isDark = document.documentElement.getAttribute("data-theme") === "dark";
+    const textCol = isDark ? "#cbd5e1" : "#334155";
+    const gridCol = isDark ? "#1e293b" : "#e2e8f0";
+
+    // 1. Donut chart
+    const p = document.getElementById("chartPie").getContext("2d");
+    p.clearRect(0, 0, 520, 240);
+    const slices = [
+      { label: "Trusted", val: state.trustedCount, col: "#10b981" },
+      { label: "Normal", val: state.totalObs - state.trustedCount - state.evilCount, col: "#64748b" },
+      { label: "Evil Twin", val: Math.max(120, state.evilCount * 35), col: "#ef4444" }
+    ];
+    const sum = slices.reduce((a, b) => a + b.val, 0);
+    let ang = -Math.PI / 2;
+    slices.forEach(s => {
+      const da = (s.val / sum) * Math.PI * 2;
+      p.beginPath(); p.moveTo(140, 120); p.arc(140, 120, 86, ang, ang + da); p.closePath();
+      p.fillStyle = s.col; p.fill();
+      ang += da;
+    });
+    p.beginPath(); p.arc(140, 120, 48, 0, Math.PI * 2);
+    p.fillStyle = isDark ? "#121824" : "#ffffff"; p.fill();
+    slices.forEach((s, i) => {
+      p.fillStyle = s.col; p.fillRect(270, 75 + i * 32, 12, 12);
+      p.fillStyle = textCol; p.font = "600 13px sans-serif";
+      p.fillText(s.label, 290, 86 + i * 32);
+    });
+
+    // 2. Bar chart (channels)
+    const b = document.getElementById("chartBar").getContext("2d");
+    b.clearRect(0, 0, 520, 240);
+    const chData = [[1, 14], [3, 4], [6, 22], [9, 6], [11, 18], [13, 3]];
+    chData.forEach(([ch, cnt], i) => {
+      const x = 44 + i * 74, h = (cnt / 25) * 160;
+      b.fillStyle = "#3b82f6";
+      b.fillRect(x, 195 - h, 38, h);
+      b.fillStyle = textCol; b.font = "12px monospace";
+      b.fillText("Ch " + ch, x + 2, 215);
+      b.fillText(String(cnt), x + 11, 188 - h);
+    });
+
+    // 3. RSSI Line chart
+    const l = document.getElementById("chartLine").getContext("2d");
+    l.clearRect(0, 0, 1100, 240);
+    l.strokeStyle = gridCol; l.lineWidth = 1;
+    for (let y = 30; y <= 190; y += 40) { l.beginPath(); l.moveTo(45, y); l.lineTo(1060, y); l.stroke(); }
+    l.beginPath(); l.strokeStyle = "#38bdf8"; l.lineWidth = 2.5;
+    state.rssiHistory.forEach((v, i) => {
+      const x = 55 + (i / Math.max(1, state.rssiHistory.length - 1)) * 990;
+      const y = 30 + ((-v - 25) / 70) * 160;
+      if (i === 0) l.moveTo(x, y); else l.lineTo(x, y);
+    });
+    l.stroke();
+  }
+
+  // Initial serial output + periodic live heartbeat
+  appendSerial(`[${nowStr()}] [SERIAL] Connected to ESP32-S3 on COM5 (USB-Enhanced-SERIAL CH343)\n`
+    + `[${nowStr()}] [ESP32-LOCAL-SOFTAP-META] SSID=ROGUEEYE_LAB BSSID=DC:DA:0C:11:22:35 CH=6 ENC=WPA2\n`
+    + `[${nowStr()}] SCAN 14\n[ESP32-OTA-SCAN]\nSSID: ROGUEEYE_LAB\nBSSID: D6:28:EB:E8:C5:0D\nRSSI: -38 dBm\nChannel: 6\nEncryption: WPA2\n---\n`);
+
+  renderAll();
+  setInterval(() => {
+    if (!state.serialConnected) return;
+    state.totalObs++;
+    const t = nowStr();
+    state.observations[0].time = t;
+    state.observations[0].rssi = -36 - Math.floor(Math.random() * 6);
+    state.rssiHistory.push(state.observations[0].rssi);
+    if (state.rssiHistory.length > 18) state.rssiHistory.shift();
+    document.getElementById("lblUpdated").textContent = "Updated " + t;
+    document.getElementById("kpiTotal").textContent = state.totalObs.toLocaleString();
+  }, 4000);
+})();
+</script>
+</body>
+</html>

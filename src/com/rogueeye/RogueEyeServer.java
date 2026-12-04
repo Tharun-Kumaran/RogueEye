@@ -1,0 +1,674 @@
+package com.rogueeye;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpServer;
+
+import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.sql.SQLException;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.Executors;
+
+public class RogueEyeServer {
+
+    public static final int PORT = 8080;
+
+    private static final ObjectMapper mapper = new ObjectMapper();
+
+    private final ObservationCoordinator coordinator;
+    private final EndpointFleetManager fleetManager;
+    private volatile WifiProtectionService protectionService;
+    private volatile DemoPortalEvent latestPortalEvent;
+    private HttpServer httpServer;
+
+    public record DemoPortalEvent(
+            String source,
+            String dummyUser,
+            String clientIp,
+            String timestamp,
+            String message
+    ) {}
+
+    public DemoPortalEvent getLatestPortalEvent() {
+        return latestPortalEvent;
+    }
+
+    public RogueEyeServer(ObservationCoordinator coordinator) {
+        this(coordinator, new EndpointFleetManager(), null);
+    }
+
+    public RogueEyeServer(
+            ObservationCoordinator coordinator,
+            EndpointFleetManager fleetManager,
+            WifiProtectionService protectionService) {
+        this.coordinator = coordinator;
+        this.fleetManager = fleetManager;
+        this.protectionService = protectionService;
+    }
+
+    public EndpointFleetManager getFleetManager() {
+        return fleetManager;
+    }
+
+    public synchronized void start() throws IOException {
+        if (httpServer != null) {
+            return;
+        }
+
+        DetectionEngine detectionEngine = coordinator.getDetectionEngine();
+        APHistory apHistory = coordinator.getApHistory();
+        DatabaseStorage databaseStorage = coordinator.getDatabaseStorage();
+
+        HttpServer server = HttpServer.create(
+                new InetSocketAddress("0.0.0.0", PORT), 0);
+
+        // STATUS ENDPOINT
+        server.createContext("/status", exchange -> {
+            if (!exchange.getRequestMethod().equalsIgnoreCase("GET")) {
+                sendResponse(exchange, 405, "GET required");
+                return;
+            }
+            sendResponse(exchange, 200, "RogueEye Java Server is running!");
+        });
+
+        // ESP32 SCAN ENDPOINT
+        server.createContext("/scan", exchange -> {
+            if (!exchange.getRequestMethod().equalsIgnoreCase("POST")) {
+                sendResponse(exchange, 405, "POST required");
+                return;
+            }
+
+            try {
+                byte[] requestData = exchange.getRequestBody().readNBytes(8193);
+                if (requestData.length > 8192) {
+                    sendResponse(exchange, 413, "Request too large");
+                    return;
+                }
+
+                AccessPoint ap = mapper.readValue(requestData, AccessPoint.class);
+
+                if (ap.getSsid() == null || ap.getSsid().isBlank()
+                        || ap.getBssid() == null || ap.getBssid().isBlank()
+                        || ap.getSource() == null || ap.getSource().isBlank()) {
+                    sendResponse(exchange, 400, "SSID, BSSID and source are required");
+                    return;
+                }
+
+                try {
+                    ObservationCoordinator.ProcessedObservation processed =
+                            coordinator.processObservation(ap, "HTTP");
+                    sendResponse(exchange, 200, processed.detectionResult());
+                } catch (SQLException e) {
+                    e.printStackTrace();
+                    sendResponse(exchange, 500, "Database storage failed");
+                }
+            } catch (Exception e) {
+                e.printStackTrace();
+                sendResponse(exchange, 400, "Invalid Wi-Fi observation");
+            }
+        });
+
+        // RAM HISTORY ENDPOINT
+        server.createContext("/history", exchange -> {
+            if (!exchange.getRequestMethod().equalsIgnoreCase("GET")) {
+                sendResponse(exchange, 405, "GET required");
+                return;
+            }
+            try {
+                List<APHistory.AccessPointRecord> history = apHistory.getLatestAccessPoints();
+                sendJson(exchange, 200, history);
+            } catch (Exception e) {
+                e.printStackTrace();
+                sendResponse(exchange, 500, "Could not retrieve history");
+            }
+        });
+
+        // API: STATISTICS
+        server.createContext("/api/stats", exchange -> {
+            if (!exchange.getRequestMethod().equalsIgnoreCase("GET")) {
+                sendResponse(exchange, 405, "GET required");
+                return;
+            }
+            try {
+                Map<String, Object> stats = databaseStorage.getDashboardStats();
+                sendJson(exchange, 200, stats);
+            } catch (SQLException e) {
+                e.printStackTrace();
+                sendResponse(exchange, 500, "Could not retrieve dashboard statistics");
+            }
+        });
+
+        // API: RECENT OBSERVATIONS
+        server.createContext("/api/observations", exchange -> {
+            if (!exchange.getRequestMethod().equalsIgnoreCase("GET")) {
+                sendResponse(exchange, 405, "GET required");
+                return;
+            }
+            try {
+                int limit = getLimit(exchange, 50);
+                List<Map<String, Object>> observations = databaseStorage.getRecentObservations(limit);
+                sendJson(exchange, 200, observations);
+            } catch (SQLException e) {
+                e.printStackTrace();
+                sendResponse(exchange, 500, "Could not retrieve observations");
+            } catch (IllegalArgumentException e) {
+                sendResponse(exchange, 400, "Invalid limit parameter");
+            }
+        });
+
+        // API: DETECTION EVENTS
+        server.createContext("/api/events", exchange -> {
+            if (!exchange.getRequestMethod().equalsIgnoreCase("GET")) {
+                sendResponse(exchange, 405, "GET required");
+                return;
+            }
+            try {
+                int limit = getLimit(exchange, 50);
+                List<Map<String, Object>> events = databaseStorage.getDetectionEvents(limit);
+                sendJson(exchange, 200, events);
+            } catch (SQLException e) {
+                e.printStackTrace();
+                sendResponse(exchange, 500, "Could not retrieve detection events");
+            } catch (IllegalArgumentException e) {
+                sendResponse(exchange, 400, "Invalid limit parameter");
+            }
+        });
+
+        // API: TRUSTED PROFILES
+        server.createContext("/api/trusted", exchange -> {
+            if (!exchange.getRequestMethod().equalsIgnoreCase("GET")) {
+                sendResponse(exchange, 405, "GET required");
+                return;
+            }
+            sendJson(exchange, 200, detectionEngine.getTrustedProfiles());
+        });
+
+        // API: CENTRAL POLICY FOR MULTI-DEVICE CLIENT AGENTS
+        server.createContext("/api/policy", exchange -> {
+            if (!exchange.getRequestMethod().equalsIgnoreCase("GET")) {
+                sendResponse(exchange, 405, "GET required");
+                return;
+            }
+            boolean guardOn = protectionService == null || protectionService.isActiveGuardEnabled();
+            Map<String, Object> policy = new LinkedHashMap<>();
+            policy.put("policyVersion", fleetManager.getPolicyVersion());
+            policy.put("activeGuardEnabled", guardOn);
+            policy.put("trustedProfiles", detectionEngine.getTrustedProfiles());
+            sendJson(exchange, 200, policy);
+        });
+
+        // API: CLIENT AGENT HEARTBEAT & REMOTE PREVENTION REPORTING
+        server.createContext("/api/agent/heartbeat", exchange -> {
+            if (!exchange.getRequestMethod().equalsIgnoreCase("POST")) {
+                sendResponse(exchange, 405, "POST required");
+                return;
+            }
+            try {
+                byte[] body = exchange.getRequestBody().readNBytes(8193);
+                if (body.length > 8192) {
+                    sendResponse(exchange, 413, "Payload too large");
+                    return;
+                }
+                EndpointFleetManager.ClientHeartbeatPayload hb =
+                        mapper.readValue(body, EndpointFleetManager.ClientHeartbeatPayload.class);
+                String remoteIp = exchange.getRemoteAddress().getAddress().getHostAddress();
+                EndpointFleetManager.ClientDeviceState saved =
+                        fleetManager.recordHeartbeat(hb, remoteIp);
+
+                // If a client laptop just blocked an Evil Twin, record it centrally in MySQL!
+                if (hb.newPreventionEvent() && hb.ssid() != null && !hb.ssid().isBlank()
+                        && hb.bssid() != null && !hb.bssid().isBlank()) {
+                    try {
+                        AccessPoint rogue = new AccessPoint();
+                        rogue.setSsid(hb.ssid());
+                        rogue.setBssid(hb.bssid());
+                        rogue.setRssi(hb.rssiDbm() == 0 ? -50 : hb.rssiDbm());
+                        rogue.setChannel(hb.channel() == 0 ? 1 : hb.channel());
+                        rogue.setEncryption("SECURED");
+                        rogue.setSource("HOST_GUARD");
+
+                        String res = "WARNING - Potential Evil Twin (Blocked on " + saved.deviceName() + ")";
+                        long obsId = databaseStorage.saveObservationAndReturnId(rogue, res);
+                        databaseStorage.savePreventionEvent(
+                                obsId,
+                                "CLIENT_THREAT_PREVENTED",
+                                "CRITICAL",
+                                "[" + saved.deviceName() + "] " + saved.lastAction()
+                        );
+                    } catch (SQLException dbEx) {
+                        System.err.println("Could not persist client prevention event: " + dbEx.getMessage());
+                    }
+                }
+
+                String pendingCmd = fleetManager.pollCommand(saved.deviceId());
+
+                Map<String, Object> ack = new LinkedHashMap<>();
+                ack.put("status", "OK");
+                ack.put("policyVersion", fleetManager.getPolicyVersion());
+                ack.put("command", pendingCmd);
+                sendJson(exchange, 200, ack);
+            } catch (Exception e) {
+                sendResponse(exchange, 400, "Invalid heartbeat payload");
+            }
+        });
+
+        // API: FLEET DEVICES LIST
+        server.createContext("/api/agents", exchange -> {
+            if (!exchange.getRequestMethod().equalsIgnoreCase("GET")) {
+                sendResponse(exchange, 405, "GET required");
+                return;
+            }
+            sendJson(exchange, 200, fleetManager.getAllDevicesAsMaps());
+        });
+
+        // API: ISOLATED CLASSROOM MOCK PORTAL TEST EVENT (SEPARATE FROM ESP32 DETECTIONS)
+        server.createContext("/api/demo/portal-event", exchange -> {
+            String method = exchange.getRequestMethod();
+            if ("GET".equalsIgnoreCase(method)) {
+                if (latestPortalEvent == null) {
+                    sendJson(exchange, 200, Map.of("recorded", false));
+                } else {
+                    sendJson(exchange, 200, latestPortalEvent);
+                }
+                return;
+            }
+            if (!"POST".equalsIgnoreCase(method)) {
+                sendResponse(exchange, 405, "GET or POST required");
+                return;
+            }
+            try {
+                byte[] body = exchange.getRequestBody().readNBytes(4097);
+                if (body.length > 4096) {
+                    sendResponse(exchange, 413, "Payload too large");
+                    return;
+                }
+                @SuppressWarnings("unchecked")
+                Map<String, Object> map = mapper.readValue(body, Map.class);
+                String dummyUser = String.valueOf(map.getOrDefault("dummyUser", "demo_user")).trim();
+                String clientIp = String.valueOf(map.getOrDefault("clientIp",
+                        exchange.getRemoteAddress().getAddress().getHostAddress())).trim();
+                String ts = String.valueOf(map.getOrDefault("timestamp",
+                        java.time.LocalDateTime.now().toString())).trim();
+                String msg = String.valueOf(map.getOrDefault("message",
+                        "User-submitted mock portal form ('" + dummyUser + "')")).trim();
+
+                latestPortalEvent = new DemoPortalEvent(
+                        "USER_DEMO_PORTAL",
+                        dummyUser,
+                        clientIp,
+                        ts,
+                        msg
+                );
+                sendJson(exchange, 200, Map.of("status", "OK", "label", "USER_SUBMITTED_TEST_EVENT"));
+            } catch (Exception e) {
+                sendResponse(exchange, 400, "Invalid portal event payload");
+            }
+        });
+
+        // EASY ONBOARDING PORTAL (WINDOWS + MOBILE) ON / AND /connect
+        server.createContext("/connect", exchange -> {
+            if (!exchange.getRequestMethod().equalsIgnoreCase("GET")) {
+                sendResponse(exchange, 405, "GET required");
+                return;
+            }
+            String baseUrl = resolveBaseUrl(exchange);
+            sendHtml(exchange, 200, buildConnectPortalHtml(baseUrl));
+        });
+
+        server.createContext("/", exchange -> {
+            String path = exchange.getRequestURI().getPath();
+            if ("/".equals(path) || path.isEmpty()) {
+                String baseUrl = resolveBaseUrl(exchange);
+                sendHtml(exchange, 200, buildConnectPortalHtml(baseUrl));
+            } else {
+                sendResponse(exchange, 404, "Not found");
+            }
+        });
+
+        // SERVE POWERSHELL CLIENT AGENT WITH AUTO-CONFIGURED CONTROLLER URL
+        server.createContext("/agent.ps1", exchange -> {
+            if (!exchange.getRequestMethod().equalsIgnoreCase("GET")) {
+                sendResponse(exchange, 405, "GET required");
+                return;
+            }
+            try {
+                Path scriptPath = Path.of("client", "RogueEyeClientAgent.ps1");
+                if (!Files.exists(scriptPath)) {
+                    sendResponse(exchange, 404, "RogueEyeClientAgent.ps1 not found on controller");
+                    return;
+                }
+                String baseUrl = resolveBaseUrl(exchange);
+                String script = Files.readString(scriptPath, StandardCharsets.UTF_8);
+                script = script.replaceFirst(
+                        "\\[string\\]\\$ControllerUrl\\s*=\\s*\"[^\"]*\"",
+                        "[string]\\$ControllerUrl = \"" + baseUrl + "\"");
+                sendResponse(exchange, 200, script);
+            } catch (Exception e) {
+                sendResponse(exchange, 500, "Failed to serve PowerShell agent: " + e.getMessage());
+            }
+        });
+
+        // 1-CLICK WINDOWS LAUNCHER DOWNLOAD (.cmd)
+        server.createContext("/download/windows", exchange -> {
+            if (!exchange.getRequestMethod().equalsIgnoreCase("GET")) {
+                sendResponse(exchange, 405, "GET required");
+                return;
+            }
+            String baseUrl = resolveBaseUrl(exchange);
+            String cmd = "@echo off\r\n"
+                    + "title RogueEye Endpoint Guard\r\n"
+                    + "echo Connecting to RogueEye Controller at " + baseUrl + " ...\r\n"
+                    + "powershell -NoProfile -ExecutionPolicy Bypass -Command \"irm '" + baseUrl + "/agent.ps1' | iex\"\r\n"
+                    + "pause\r\n";
+            byte[] bytes = cmd.getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().set("Content-Type", "application/octet-stream");
+            exchange.getResponseHeaders().set("Content-Disposition", "attachment; filename=\"Join-RogueEye.cmd\"");
+            exchange.getResponseHeaders().set("Cache-Control", "no-store");
+            exchange.sendResponseHeaders(200, bytes.length);
+            try (var output = exchange.getResponseBody()) {
+                output.write(bytes);
+            }
+        });
+
+        // PURE JAVA NOTICE ON /dashboard
+        server.createContext("/dashboard", exchange -> {
+            sendResponse(exchange, 200,
+                    "RogueEye now runs as a 100% Pure JavaFX Security Control Center application. Open /connect to enroll Windows laptops or mobile phones.");
+        });
+
+        server.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
+        server.start();
+        this.httpServer = server;
+    }
+
+    public synchronized void stop() {
+        if (httpServer != null) {
+            httpServer.stop(0);
+            httpServer = null;
+        }
+    }
+
+    public synchronized boolean isRunning() {
+        return httpServer != null;
+    }
+
+    public static void main(String[] args) {
+        try {
+            DetectionEngine engine = new DetectionEngine();
+            APHistory history = new APHistory();
+            DatabaseStorage storage = new DatabaseStorage();
+            ObservationCoordinator coordinator = new ObservationCoordinator(engine, history, storage);
+
+            RogueEyeServer server = new RogueEyeServer(coordinator);
+            server.start();
+            System.out.println("RogueEye HTTP Server started on port " + PORT);
+        } catch (IOException e) {
+            System.out.println("Server failed to start.");
+            e.printStackTrace();
+        }
+    }
+
+    private static int getLimit(HttpExchange exchange, int defaultLimit) {
+        String query = exchange.getRequestURI().getRawQuery();
+        if (query == null || query.isBlank()) {
+            return defaultLimit;
+        }
+        for (String parameter : query.split("&")) {
+            String[] parts = parameter.split("=", 2);
+            if (parts.length == 2 && parts[0].equals("limit")) {
+                try {
+                    return Integer.parseInt(parts[1]);
+                } catch (NumberFormatException e) {
+                    throw new IllegalArgumentException("Invalid limit");
+                }
+            }
+        }
+        return defaultLimit;
+    }
+
+    private static void sendJson(HttpExchange exchange, int status, Object data)
+            throws IOException {
+        byte[] response = mapper.writeValueAsBytes(data);
+        exchange.getResponseHeaders().set("Content-Type", "application/json; charset=UTF-8");
+        exchange.getResponseHeaders().set("Cache-Control", "no-store");
+        exchange.sendResponseHeaders(status, response.length);
+        try (var output = exchange.getResponseBody()) {
+            output.write(response);
+        }
+    }
+
+    private static String resolveBaseUrl(HttpExchange exchange) {
+        String host = exchange.getRequestHeaders().getFirst("Host");
+        if (host == null || host.isBlank()) {
+            host = "localhost:" + PORT;
+        }
+        String proto = exchange.getRequestHeaders().getFirst("X-Forwarded-Proto");
+        String scheme = (proto != null && proto.equalsIgnoreCase("https")) ? "https" : "http";
+        return scheme + "://" + host.trim();
+    }
+
+    private static void sendHtml(HttpExchange exchange, int status, String html)
+            throws IOException {
+        byte[] response = html.getBytes(StandardCharsets.UTF_8);
+        exchange.getResponseHeaders().set("Content-Type", "text/html; charset=UTF-8");
+        exchange.getResponseHeaders().set("Cache-Control", "no-store");
+        exchange.sendResponseHeaders(status, response.length);
+        try (var output = exchange.getResponseBody()) {
+            output.write(response);
+        }
+    }
+
+    private static String buildConnectPortalHtml(String baseUrl) {
+        String psCmd = "irm " + baseUrl + "/agent.ps1 | iex";
+        return """
+                <!DOCTYPE html>
+                <html lang="en">
+                <head>
+                <meta charset="UTF-8">
+                <meta name="viewport" content="width=device-width, initial-scale=1.0">
+                <title>RogueEye — Connect Device</title>
+                <style>
+                  *{box-sizing:border-box;margin:0;padding:0}
+                  body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:#0b1120;color:#e2e8f0;min-height:100vh;padding:20px;line-height:1.5}
+                  .wrap{max-width:680px;margin:0 auto}
+                  .hdr{text-align:center;margin-bottom:22px}
+                  .badge{display:inline-block;background:#1e293b;color:#38bdf8;border:1px solid #334155;padding:4px 12px;border-radius:999px;font-size:12px;font-weight:600;letter-spacing:.06em;margin-bottom:8px}
+                  h1{font-size:26px;font-weight:700;color:#f8fafc}
+                  .sub{color:#94a3b8;font-size:14px;margin-top:4px}
+                  .card{background:#111827;border:1px solid #1f2937;border-radius:14px;padding:20px;margin-bottom:16px}
+                  .card h2{font-size:17px;color:#f8fafc;margin-bottom:6px;display:flex;align-items:center;gap:8px}
+                  .muted{color:#94a3b8;font-size:13px;margin-bottom:14px}
+                  .btn{display:inline-block;width:100%;text-align:center;padding:12px 16px;border-radius:10px;border:none;font-size:15px;font-weight:600;cursor:pointer;text-decoration:none;transition:opacity .15s}
+                  .btn:active{opacity:.85}
+                  .btn-primary{background:#2563eb;color:#fff}
+                  .btn-green{background:#059669;color:#fff}
+                  .btn-red{background:#dc2626;color:#fff}
+                  .btn-secondary{background:#1e293b;color:#e2e8f0;border:1px solid #334155;margin-top:8px}
+                  .codebox{background:#020617;border:1px solid #1e293b;border-radius:8px;padding:10px 12px;font-family:Consolas,monospace;font-size:13px;color:#38bdf8;word-break:break-all;margin-top:10px}
+                  input[type=text]{width:100%;padding:11px 12px;border-radius:10px;border:1px solid #334155;background:#020617;color:#f8fafc;font-size:15px;margin-bottom:10px}
+                  .status-pill{display:inline-block;padding:4px 10px;border-radius:999px;font-size:12px;font-weight:700;margin-top:10px}
+                  .pill-off{background:#1e293b;color:#94a3b8}
+                  .pill-on{background:#064e3b;color:#34d399}
+                  .trust-list{margin-top:12px;border-top:1px solid #1f2937;padding-top:12px}
+                  .trust-item{background:#0f172a;border:1px solid #1e293b;border-radius:8px;padding:8px 10px;margin-top:6px;font-size:13px}
+                  .mono{font-family:Consolas,monospace;color:#94a3b8;font-size:12px}
+                  #alertOverlay{display:none;position:fixed;inset:0;background:rgba(153,27,27,.97);z-index:9999;padding:28px;flex-direction:column;justify-content:center;align-items:center;text-align:center}
+                  #alertOverlay h2{font-size:28px;color:#fff;margin-bottom:12px}
+                  #alertOverlay p{font-size:16px;color:#fecaca;max-width:420px;margin-bottom:24px}
+                </style>
+                </head>
+                <body>
+                <div class="wrap">
+                  <div class="hdr">
+                    <div class="badge">ROGUEEYE CONTROLLER</div>
+                    <h1>Connect Your Device</h1>
+                    <p class="sub">Zero-install onboarding for Windows laptops &amp; mobile phones</p>
+                  </div>
+
+                  <div class="card">
+                    <h2>Mobile Phone (Android &amp; iPhone)</h2>
+                    <p class="muted">No app install required. Tap Connect to register this phone with the RogueEye Controller, view Trusted Wi-Fi networks, and receive instant disconnect alarms.</p>
+                    <input id="devName" type="text" placeholder="Enter phone name (e.g. Tharun's Phone)" />
+                    <button id="btnMobileToggle" class="btn btn-green" onclick="toggleMobileAgent()">Connect This Phone</button>
+                    <div><span id="mobStatus" class="status-pill pill-off">Not connected</span></div>
+                    <div id="trustedBox" class="trust-list" style="display:none">
+                      <div style="font-size:13px;font-weight:600;color:#cbd5e1">Approved Trusted Wi-Fi Networks</div>
+                      <div id="trustedItems"></div>
+                    </div>
+                  </div>
+
+                  <div class="card">
+                    <h2>Windows Laptop (No Java Needed)</h2>
+                    <p class="muted">Automatically monitors Wi-Fi BSSID, blocks Evil Twin hotspots, and supports remote Disconnect from the Controller.</p>
+                    <a class="btn btn-primary" href="/download/windows">Download Join-RogueEye.cmd (1-Click)</a>
+                    <div class="codebox" id="psCmd">""" + psCmd + """
+                </div>
+                    <button class="btn btn-secondary" onclick="copyPs()">Copy 1-Line PowerShell Command</button>
+                  </div>
+                </div>
+
+                <div id="alertOverlay">
+                  <h2>DISCONNECT WI-FI NOW!</h2>
+                  <p>Your RogueEye Controller sent an emergency remote disconnect alert for this device. Turn off Wi-Fi in your phone settings immediately.</p>
+                  <button class="btn btn-secondary" style="max-width:260px;background:#fff;color:#991b1b;border:none" onclick="dismissAlert()">I Turned Off Wi-Fi</button>
+                </div>
+
+                <script>
+                  const isIOS = /iPhone|iPad|iPod/i.test(navigator.userAgent);
+                  const isAndroid = /Android/i.test(navigator.userAgent);
+                  const osLabel = isAndroid ? 'Android (Mobile Web)' : (isIOS ? 'iOS (Mobile Web)' : 'Web Client');
+                  const nameInput = document.getElementById('devName');
+                  const saved = localStorage.getItem('rogueeye_dev_name');
+                  nameInput.value = saved || (isAndroid ? 'Android-Phone' : (isIOS ? 'iPhone' : 'Mobile-Device'));
+
+                  let running = false;
+                  let timer = null;
+                  let policyVer = 0;
+                  let lastAct = 'Connected via Mobile Web Portal';
+
+                  function copyPs() {
+                    const txt = document.getElementById('psCmd').innerText.trim();
+                    navigator.clipboard.writeText(txt).then(() => alert('Copied! Paste into PowerShell on any Windows laptop.'));
+                  }
+
+                  function playAlarm() {
+                    try { if (navigator.vibrate) navigator.vibrate([400, 150, 400, 150, 600]); } catch(e) {}
+                    try {
+                      const ctx = new (window.AudioContext || window.webkitAudioContext)();
+                      const osc = ctx.createOscillator();
+                      const gain = ctx.createGain();
+                      osc.type = 'square';
+                      osc.frequency.value = 880;
+                      gain.gain.value = 0.25;
+                      osc.connect(gain);
+                      gain.connect(ctx.destination);
+                      osc.start();
+                      setTimeout(() => { osc.stop(); ctx.close(); }, 900);
+                    } catch(e) {}
+                  }
+
+                  function triggerRemoteAlert() {
+                    document.getElementById('alertOverlay').style.display = 'flex';
+                    playAlarm();
+                    lastAct = 'Remote disconnect alert received on phone';
+                  }
+
+                  function dismissAlert() {
+                    document.getElementById('alertOverlay').style.display = 'none';
+                    lastAct = 'User acknowledged disconnect alert';
+                  }
+
+                  async function syncPolicy() {
+                    try {
+                      const r = await fetch('/api/policy');
+                      if (!r.ok) return;
+                      const p = await r.json();
+                      policyVer = p.policyVersion || 0;
+                      const list = p.trustedProfiles || [];
+                      const box = document.getElementById('trustedBox');
+                      const items = document.getElementById('trustedItems');
+                      box.style.display = 'block';
+                      if (list.length === 0) {
+                        items.innerHTML = '<div class="trust-item muted">No trusted networks configured yet.</div>';
+                      } else {
+                        items.innerHTML = list.map(t =>
+                          '<div class="trust-item"><strong>' + (t.ssid || '') + '</strong><div class="mono">BSSID: ' + (t.bssid || '') + ' &middot; ' + (t.expectedEncryption || 'ANY') + '</div></div>'
+                        ).join('');
+                      }
+                    } catch(e) {}
+                  }
+
+                  async function sendBeat() {
+                    const name = (nameInput.value || 'Mobile-Device').trim();
+                    localStorage.setItem('rogueeye_dev_name', name);
+                    try {
+                      const r = await fetch('/api/agent/heartbeat', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                          deviceId: 'MOB-' + name,
+                          deviceName: name,
+                          osName: osLabel,
+                          connected: true,
+                          ssid: 'Mobile Portal',
+                          bssid: 'MOBILE-WEB',
+                          channel: 0,
+                          rssiDbm: -50,
+                          verdict: 'VERIFIED_SAFE',
+                          lastAction: lastAct,
+                          policyVersion: policyVer,
+                          newPreventionEvent: false
+                        })
+                      });
+                      if (r.ok) {
+                        const ack = await r.json();
+                        if (ack.command === 'DISCONNECT_WIFI') {
+                          triggerRemoteAlert();
+                        }
+                      }
+                    } catch(e) {}
+                  }
+
+                  function toggleMobileAgent() {
+                    const btn = document.getElementById('btnMobileToggle');
+                    const pill = document.getElementById('mobStatus');
+                    if (!running) {
+                      running = true;
+                      btn.innerText = 'Stop Connection';
+                      btn.className = 'btn btn-red';
+                      pill.innerText = 'Connected to RogueEye Controller';
+                      pill.className = 'status-pill pill-on';
+                      syncPolicy();
+                      sendBeat();
+                      timer = setInterval(() => { sendBeat(); syncPolicy(); }, 2000);
+                    } else {
+                      running = false;
+                      if (timer) clearInterval(timer);
+                      btn.innerText = 'Connect This Phone';
+                      btn.className = 'btn btn-green';
+                      pill.innerText = 'Not connected';
+                      pill.className = 'status-pill pill-off';
+                    }
+                  }
+                </script>
+                </body>
+                </html>
+                """;
+    }
+
+    private static void sendResponse(HttpExchange exchange, int status, String message)
+            throws IOException {
+        byte[] response = message.getBytes(StandardCharsets.UTF_8);
+        exchange.getResponseHeaders().set("Content-Type", "text/plain; charset=UTF-8");
+        exchange.sendResponseHeaders(status, response.length);
+        try (var output = exchange.getResponseBody()) {
+            output.write(response);
+        }
+    }
+}
