@@ -16,7 +16,9 @@ RogueEye is a portable **Client–Server–Gateway** Wi-Fi security platform bui
 
 ## Quick Start with Docker Compose (Portable Anywhere)
 ```bash
-docker compose up --build -d
+# Pull prebuilt image from GitHub Container Registry or build locally:
+docker pull ghcr.io/tharun-kumaran/rogueeye:latest
+docker compose up -d
 ```
 - **Web Control Center & AI Dashboard:** `http://localhost:8080/`
 - **Device Onboarding Portal:** `http://localhost:8080/connect`

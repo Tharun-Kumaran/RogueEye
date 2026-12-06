@@ -20,6 +20,7 @@ services:
       retries: 15
 
   rogueeye-server:
+    image: ghcr.io/tharun-kumaran/rogueeye:latest
     build:
       context: .
       dockerfile: Dockerfile
