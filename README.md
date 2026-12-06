@@ -1,21 +1,25 @@
-# RogueEye — Wi-Fi Evil Twin Detection & Endpoint Guard
+# RogueEye — Zero-Trust ESP32-S3 Wi-Fi Gateway, AI Firewall & 16×2 I²C LCD Control Center
 
-RogueEye is a Java 25 + ESP32-S3 + MySQL wireless security control center that detects Evil Twin Wi-Fi access points (same SSID, untrusted BSSID / encryption downgrade) and automatically disconnects protected Windows endpoints.
+RogueEye is a portable **Client–Server–Gateway** Wi-Fi security platform built on **ESP32-S3 + 16×2 I²C LCD (PCF8574) + Java 25 + MySQL 8.4 + Docker**:
 
-**Live Web Control Center:** https://tharun-kumaran.github.io/RogueEye/
+1. **Zero-Trust Wi-Fi Gateway (`firmware/rogueeye_esp32s3_trusted_ap/`)**:
+   - Instead of connecting laptops or mobile phones directly to unknown surrounding Wi-Fi, clients connect to the ESP32-S3 SoftAP **`RogueEye-Gateway`** (`192.168.4.1`).
+   - The ESP32-S3 scans 2.4 GHz airspace, evaluates every AP against its **Persistent NVS Rule Book** and **On-Device 6-Signal Edge AI Threat Scorer (0–100)**, and only enables upstream **LWIP NAPT** (`WiFi.AP.enableNAPT(true)`) when an AP is verified `SAFE_TRUSTED`.
+   - Any Evil Twin BSSID mismatch, lookalike SSID, security downgrade, or rule revocation immediately cuts NAPT (`WiFi.AP.enableNAPT(false)`) and triggers a blinking **16×2 I²C LCD Threat Interrupt**.
+2. **16×2 Character LCD HUD (PCF8574 I²C @ `0x27`/`0x3F`, `SDA=GPIO8`, `SCL=GPIO9`)**:
+   - Displays 4 rotating telemetry screens (Gateway Uplink, Airspace & Clients, Edge AI & Rule Book, Client AP/IP) plus live Threat Interrupt alerts and custom dashboard messages (`CMD:LCD_MSG`).
+3. **Explainable 6-Signal AI Security Engine (`src/com/rogueeye/AiThreatEngine.java`)**:
+   - Scores every surrounding AP (`0–100`) using Evil Twin BSSID mismatch, Encryption Downgrade/Open lure, Levenshtein SSID lookalike detection, Welford RSSI Z-Score anomaly tracking, Channel collision, and IEEE 802.3 U/L MAC spoofing, plus an interactive **AI Security Advisor** (`/api/ai/ask`).
+4. **Java 25 Backend, Desktop Control Center & Web Dashboard**:
+   - Web Control Center served on `http://localhost:8080/` and `/dashboard` (plus standalone interactive mode at **https://tharun-kumaran.github.io/RogueEye/**).
+   - Multi-device endpoint onboarding at `/connect` and native JavaFX Desktop UI (`Launch-RogueEye.cmd`).
 
-## Architecture
-- **Java Backend & HTTP Server (`src/com/rogueeye/RogueEyeServer.java`):** Port `8080` server hosting `/connect`, `/agent.ps1`, `/download/windows`, `/scan`, `/api/policy`, `/api/agent/heartbeat`, `/api/agents`, `/api/stats`, `/api/observations`, `/api/events`.
-- **JavaFX Desktop Control Center (`src/com/rogueeye/RogueEyeApp.java`):** 5-view native desktop UI (`Monitor`, `Devices`, `Trusted Networks`, `Analytics`, `ESP32 Serial`) with local Windows `netsh` auto-disconnect protection.
-- **ESP32-S3 Firmware (`firmware/rogueeye_esp32s3_trusted_ap/`):** 2.4 GHz Trusted SoftAP & OTA airspace scanner reporting over USB Serial (`115200` baud).
-- **Windows Endpoint Agents (`client/`):** Zero-Java PowerShell (`RogueEyeClientAgent.ps1`) and Pure Java (`RogueEyeClientAgent.java`) endpoint guards with offline policy caching and remote disconnect support.
-- **MySQL Persistence (`docker/schema.sql`):** Stores `access_points`, `observations`, and `detection_events`.
-
-## Quick Start with Docker Compose (Server + MySQL)
+## Quick Start with Docker Compose (Portable Anywhere)
 ```bash
 docker compose up --build -d
 ```
-- RogueEye HTTP Server & Onboarding Portal: `http://localhost:8080/connect`
-- MySQL Database: `localhost:3306` (`rogueeye` schema auto-initialized from `docker/schema.sql`)
+- **Web Control Center & AI Dashboard:** `http://localhost:8080/`
+- **Device Onboarding Portal:** `http://localhost:8080/connect`
+- **MySQL 8.4 Database:** `localhost:3306` (auto-initialized from `docker/schema.sql`)
 
-> **Windows Host Note:** Docker runs the RogueEye HTTP Server and MySQL database cleanly anywhere. For local Windows `netsh` auto-disconnect, JavaFX desktop UI, and direct ESP32-S3 USB `COM5` serial scanning, run `Launch-RogueEye.cmd` natively on Windows (set `ROGUEEYE_DB_URL`, `ROGUEEYE_DB_USER`, `ROGUEEYE_DB_PASSWORD` if connecting to a custom MySQL instance).
+> **Hardware Note (Windows Host):** Plug your ESP32-S3 + 16×2 I²C LCD into USB (`COM5` CH343) and run `Launch-RogueEye.cmd` or `java -cp "target/classes;..." com.rogueeye.RogueEyeServer` natively on Windows to bridge USB Serial telemetry + NVS rule sync alongside Docker or local MySQL (`MySQL80`). If MySQL is temporarily unreachable, `DatabaseStorage` automatically falls back to in-memory storage without failing requests.

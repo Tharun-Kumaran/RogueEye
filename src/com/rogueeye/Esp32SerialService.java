@@ -4,13 +4,20 @@ import com.fazecast.jSerialComm.SerialPort;
 
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -40,8 +47,37 @@ public class Esp32SerialService {
     private volatile String localSoftApBssid = "";
     private volatile String localSoftApEncryption = "SECURED";
 
+    private volatile Supplier<List<DetectionEngine.TrustedProfile>> ruleSupplier;
+    private final Deque<String> recentLogs = new ArrayDeque<>(128);
+    private final Map<String, Object> gatewayStatus = new ConcurrentHashMap<>();
+    private final Map<String, Map<String, Object>> latestAiScores = new ConcurrentHashMap<>();
+
     public Esp32SerialService(ObservationCoordinator coordinator) {
         this.coordinator = coordinator;
+        resetGatewayDefaults();
+    }
+
+    private void resetGatewayDefaults() {
+        gatewayStatus.put("apSsid", "RogueEye-Gateway");
+        gatewayStatus.put("apIp", "192.168.4.1");
+        gatewayStatus.put("clients", 0);
+        gatewayStatus.put("uplinkState", "DISCONNECTED");
+        gatewayStatus.put("upstreamSsid", "");
+        gatewayStatus.put("upstreamBssid", "");
+        gatewayStatus.put("upstreamIp", "0.0.0.0");
+        gatewayStatus.put("naptActive", false);
+        gatewayStatus.put("rulesCount", 0);
+        gatewayStatus.put("safeCount", 0);
+        gatewayStatus.put("blockedCount", 0);
+        gatewayStatus.put("threatsCount", 0);
+        gatewayStatus.put("maxAiRisk", 0);
+        gatewayStatus.put("strictMode", true);
+        gatewayStatus.put("lcdLine1", "ESP32 Waiting...");
+        gatewayStatus.put("lcdLine2", "Connect COM Port");
+    }
+
+    public void setRuleSupplier(Supplier<List<DetectionEngine.TrustedProfile>> supplier) {
+        this.ruleSupplier = supplier;
     }
 
     public void addLogListener(Consumer<String> listener) {
@@ -119,7 +155,72 @@ public class Esp32SerialService {
         readerThread = new Thread(() -> readLoop(port), "ESP32-Serial-Reader");
         readerThread.setDaemon(true);
         readerThread.start();
+
+        Supplier<List<DetectionEngine.TrustedProfile>> supplier = this.ruleSupplier;
+        if (supplier != null) {
+            Thread syncThread = new Thread(() -> {
+                try {
+                    Thread.sleep(1600);
+                    if (isConnected()) {
+                        syncRulesToEsp32(supplier.get());
+                        sendCommand("CMD:STATUS");
+                    }
+                } catch (InterruptedException ignored) {
+                }
+            }, "ESP32-Rule-Sync");
+            syncThread.setDaemon(true);
+            syncThread.start();
+        }
         return true;
+    }
+
+    public synchronized boolean sendCommand(String command) {
+        if (!connected || activePort == null || !activePort.isOpen() || command == null || command.isBlank()) {
+            return false;
+        }
+        try {
+            String line = command.trim() + "\n";
+            byte[] bytes = line.getBytes(StandardCharsets.UTF_8);
+            OutputStream out = activePort.getOutputStream();
+            if (out == null) {
+                return false;
+            }
+            out.write(bytes);
+            out.flush();
+            emitLog("[SERIAL-TX] " + command.trim());
+            return true;
+        } catch (Exception e) {
+            emitLog("[SERIAL-TX-ERR] " + e.getMessage());
+            return false;
+        }
+    }
+
+    public synchronized int syncRulesToEsp32(List<DetectionEngine.TrustedProfile> rules) {
+        if (!isConnected() || rules == null) {
+            return 0;
+        }
+        sendCommand("CMD:RULE_CLEAR");
+        int sent = 0;
+        for (DetectionEngine.TrustedProfile rule : rules) {
+            if (!rule.isEnabled()) {
+                continue;
+            }
+            String ssid = sanitizeSerialToken(rule.getSsid());
+            String bssid = sanitizeSerialToken(rule.getBssid());
+            String enc = sanitizeSerialToken(rule.getExpectedEncryption() == null ? "SECURED" : rule.getExpectedEncryption());
+            String mesh = rule.isAllowMeshSiblings() ? "1" : "0";
+            String maxRisk = String.valueOf(rule.getMaxAiRisk() > 0 ? rule.getMaxAiRisk() : 45);
+            String pass = sanitizeSerialToken(rule.getPassphrase());
+            if (sendCommand("CMD:RULE_ADD|" + ssid + "|" + bssid + "|" + enc + "|" + mesh + "|" + maxRisk + "|" + pass)) {
+                sent++;
+            }
+        }
+        return sent;
+    }
+
+    private static String sanitizeSerialToken(String s) {
+        if (s == null) return "";
+        return s.replace("|", "/").replace("\r", "").replace("\n", "").trim();
     }
 
     public synchronized void disconnect() {
@@ -214,6 +315,14 @@ public class Esp32SerialService {
                     parseSoftApMetaLine(line);
                     continue;
                 }
+                if (line.startsWith("[ESP32-GW-STATUS]")) {
+                    parseGatewayStatusLine(line);
+                    continue;
+                }
+                if (line.startsWith("[ESP32-AI-SCORE]")) {
+                    parseAiScoreLine(line);
+                    continue;
+                }
                 if (line.equals("[ESP32-LOCAL-SOFTAP]")) {
                     pendingSource = "ESP32_AP";
                     continue;
@@ -285,12 +394,120 @@ public class Esp32SerialService {
     }
 
     private void emitLog(String message) {
+        synchronized (recentLogs) {
+            if (recentLogs.size() >= 120) {
+                recentLogs.removeFirst();
+            }
+            recentLogs.addLast(message);
+        }
         for (Consumer<String> listener : logListeners) {
             try {
                 listener.accept(message);
             } catch (Exception ignored) {
             }
         }
+    }
+
+    public List<String> getRecentLogs() {
+        synchronized (recentLogs) {
+            return new ArrayList<>(recentLogs);
+        }
+    }
+
+    private void parseGatewayStatusLine(String line) {
+        String body = line.substring("[ESP32-GW-STATUS]".length()).trim();
+        Map<String, String> kv = parseKeyValues(body, new String[]{
+                "AP_SSID", "AP_IP", "CLIENTS", "UPLINK", "UP_SSID", "UP_BSSID",
+                "UP_IP", "NAPT", "RULES", "SAFE", "BLOCKED", "THREATS",
+                "MAX_AI", "STRICT", "LCD1", "LCD2"
+        });
+        if (kv.containsKey("AP_SSID")) gatewayStatus.put("apSsid", kv.get("AP_SSID"));
+        if (kv.containsKey("AP_IP")) gatewayStatus.put("apIp", kv.get("AP_IP"));
+        if (kv.containsKey("CLIENTS")) gatewayStatus.put("clients", parseIntSafe(kv.get("CLIENTS"), 0));
+        if (kv.containsKey("UPLINK")) gatewayStatus.put("uplinkState", kv.get("UPLINK"));
+        if (kv.containsKey("UP_SSID")) {
+            String u = kv.get("UP_SSID");
+            gatewayStatus.put("upstreamSsid", "NONE".equals(u) ? "" : u);
+        }
+        if (kv.containsKey("UP_BSSID")) {
+            String b = kv.get("UP_BSSID");
+            gatewayStatus.put("upstreamBssid", "NONE".equals(b) ? "" : b);
+        }
+        if (kv.containsKey("UP_IP")) gatewayStatus.put("upstreamIp", kv.get("UP_IP"));
+        if (kv.containsKey("NAPT")) gatewayStatus.put("naptActive", "1".equals(kv.get("NAPT")));
+        if (kv.containsKey("RULES")) gatewayStatus.put("rulesCount", parseIntSafe(kv.get("RULES"), 0));
+        if (kv.containsKey("SAFE")) gatewayStatus.put("safeCount", parseIntSafe(kv.get("SAFE"), 0));
+        if (kv.containsKey("BLOCKED")) gatewayStatus.put("blockedCount", parseIntSafe(kv.get("BLOCKED"), 0));
+        if (kv.containsKey("THREATS")) gatewayStatus.put("threatsCount", parseIntSafe(kv.get("THREATS"), 0));
+        if (kv.containsKey("MAX_AI")) gatewayStatus.put("maxAiRisk", parseIntSafe(kv.get("MAX_AI"), 0));
+        if (kv.containsKey("STRICT")) gatewayStatus.put("strictMode", "1".equals(kv.get("STRICT")));
+        if (kv.containsKey("LCD1")) gatewayStatus.put("lcdLine1", kv.get("LCD1"));
+        if (kv.containsKey("LCD2")) gatewayStatus.put("lcdLine2", kv.get("LCD2"));
+        notifyStatus();
+    }
+
+    private void parseAiScoreLine(String line) {
+        String body = line.substring("[ESP32-AI-SCORE]".length()).trim();
+        Map<String, String> kv = parseKeyValues(body, new String[]{"SSID", "BSSID", "RISK", "CLASS", "REASON"});
+        String bssid = DetectionEngine.normalizeBssid(kv.getOrDefault("BSSID", ""));
+        if (!bssid.isBlank()) {
+            Map<String, Object> entry = new LinkedHashMap<>();
+            entry.put("ssid", kv.getOrDefault("SSID", ""));
+            entry.put("bssid", bssid);
+            entry.put("edgeAiRisk", parseIntSafe(kv.get("RISK"), 0));
+            entry.put("edgeClass", kv.getOrDefault("CLASS", ""));
+            entry.put("edgeReason", kv.getOrDefault("REASON", ""));
+            latestAiScores.put(bssid, entry);
+        }
+    }
+
+    private static Map<String, String> parseKeyValues(String body, String[] orderedKeys) {
+        Map<String, String> result = new LinkedHashMap<>();
+        List<int[]> spans = new ArrayList<>();
+        List<String> foundKeys = new ArrayList<>();
+        for (String key : orderedKeys) {
+            String marker = key + "=";
+            int idx = body.indexOf(marker);
+            if (idx >= 0 && (idx == 0 || body.charAt(idx - 1) == ' ')) {
+                spans.add(new int[]{idx, idx + marker.length()});
+                foundKeys.add(key);
+            }
+        }
+        // Sort by index position
+        List<Integer> order = new ArrayList<>();
+        for (int i = 0; i < spans.size(); i++) order.add(i);
+        order.sort((a, b) -> Integer.compare(spans.get(a)[0], spans.get(b)[0]));
+
+        for (int k = 0; k < order.size(); k++) {
+            int idx = order.get(k);
+            int valStart = spans.get(idx)[1];
+            int valEnd = (k + 1 < order.size()) ? spans.get(order.get(k + 1))[0] : body.length();
+            result.put(foundKeys.get(idx), body.substring(valStart, valEnd).trim());
+        }
+        return result;
+    }
+
+    private static int parseIntSafe(String raw, int fallback) {
+        if (raw == null || raw.isBlank()) return fallback;
+        try {
+            return Integer.parseInt(raw.trim());
+        } catch (NumberFormatException e) {
+            return fallback;
+        }
+    }
+
+    public Map<String, Object> getGatewayStatus() {
+        Map<String, Object> snapshot = new LinkedHashMap<>(gatewayStatus);
+        snapshot.put("connected", connected);
+        snapshot.put("portName", connectedPortName);
+        snapshot.put("lastScanNumber", lastScanNumber);
+        snapshot.put("statusMessage", statusMessage);
+        snapshot.put("lastActivityTime", lastActivityTime == null ? null : lastActivityTime.toString());
+        return snapshot;
+    }
+
+    public Map<String, Map<String, Object>> getLatestAiScores() {
+        return new LinkedHashMap<>(latestAiScores);
     }
 
     private void notifyStatus() {

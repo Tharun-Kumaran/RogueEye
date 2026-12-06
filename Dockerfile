@@ -17,6 +17,7 @@ WORKDIR /app
 COPY --from=builder /build/target/classes /app/classes
 COPY --from=builder /build/target/lib /app/lib
 COPY client /app/client
+COPY docs /app/docs
 COPY trusted_profiles.json /app/trusted_profiles.json
 
 EXPOSE 8080

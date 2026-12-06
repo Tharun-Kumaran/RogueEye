@@ -323,6 +323,8 @@ public class RogueEyeApp extends Application {
         fleetManager = new EndpointFleetManager();
         httpServer = new RogueEyeServer(coordinator, fleetManager, protectionService);
         serialService = new Esp32SerialService(coordinator);
+        serialService.setRuleSupplier(detectionEngine::getTrustedProfiles);
+        httpServer.setSerialService(serialService);
     }
 
     private void startBackgroundServices() {
@@ -1728,6 +1730,9 @@ public class RogueEyeApp extends Application {
             fleetManager.incrementPolicyVersion();
         }
         trustedProfileRows.setAll(detectionEngine.getTrustedProfiles());
+        if (serialService != null && serialService.isConnected()) {
+            bgExecutor.submit(() -> serialService.syncRulesToEsp32(detectionEngine.getTrustedProfiles()));
+        }
     }
 
     private void updateDemoCollisionCard(List<Map<String, Object>> recentObs) {

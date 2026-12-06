@@ -6,12 +6,14 @@ import com.sun.net.httpserver.HttpServer;
 
 import java.io.IOException;
 import java.net.InetSocketAddress;
+import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.SQLException;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.Executors;
 
@@ -23,9 +25,19 @@ public class RogueEyeServer {
 
     private final ObservationCoordinator coordinator;
     private final EndpointFleetManager fleetManager;
+    private final AiThreatEngine aiThreatEngine = new AiThreatEngine();
     private volatile WifiProtectionService protectionService;
+    private volatile Esp32SerialService serialService;
     private volatile DemoPortalEvent latestPortalEvent;
     private HttpServer httpServer;
+
+    public void setSerialService(Esp32SerialService serialService) {
+        this.serialService = serialService;
+    }
+
+    public AiThreatEngine getAiThreatEngine() {
+        return aiThreatEngine;
+    }
 
     public record DemoPortalEvent(
             String source,
@@ -65,11 +77,14 @@ public class RogueEyeServer {
         APHistory apHistory = coordinator.getApHistory();
         DatabaseStorage databaseStorage = coordinator.getDatabaseStorage();
 
+        coordinator.addListener(obs -> aiThreatEngine.recordTelemetry(obs.accessPoint()));
+
         HttpServer server = HttpServer.create(
                 new InetSocketAddress("0.0.0.0", PORT), 0);
 
         // STATUS ENDPOINT
         server.createContext("/status", exchange -> {
+            if (handleCorsPreflight(exchange)) return;
             if (!exchange.getRequestMethod().equalsIgnoreCase("GET")) {
                 sendResponse(exchange, 405, "GET required");
                 return;
@@ -79,6 +94,7 @@ public class RogueEyeServer {
 
         // ESP32 SCAN ENDPOINT
         server.createContext("/scan", exchange -> {
+            if (handleCorsPreflight(exchange)) return;
             if (!exchange.getRequestMethod().equalsIgnoreCase("POST")) {
                 sendResponse(exchange, 405, "POST required");
                 return;
@@ -131,12 +147,17 @@ public class RogueEyeServer {
 
         // API: STATISTICS
         server.createContext("/api/stats", exchange -> {
+            if (handleCorsPreflight(exchange)) return;
             if (!exchange.getRequestMethod().equalsIgnoreCase("GET")) {
                 sendResponse(exchange, 405, "GET required");
                 return;
             }
             try {
                 Map<String, Object> stats = databaseStorage.getDashboardStats();
+                stats.put("storageMode", databaseStorage.getStorageMode());
+                Esp32SerialService serial = this.serialService;
+                stats.put("esp32Connected", serial != null && serial.isConnected());
+                stats.put("gatewayNaptActive", serial != null && Boolean.TRUE.equals(serial.getGatewayStatus().get("naptActive")));
                 sendJson(exchange, 200, stats);
             } catch (SQLException e) {
                 e.printStackTrace();
@@ -146,6 +167,7 @@ public class RogueEyeServer {
 
         // API: RECENT OBSERVATIONS
         server.createContext("/api/observations", exchange -> {
+            if (handleCorsPreflight(exchange)) return;
             if (!exchange.getRequestMethod().equalsIgnoreCase("GET")) {
                 sendResponse(exchange, 405, "GET required");
                 return;
@@ -153,6 +175,21 @@ public class RogueEyeServer {
             try {
                 int limit = getLimit(exchange, 50);
                 List<Map<String, Object>> observations = databaseStorage.getRecentObservations(limit);
+                List<DetectionEngine.TrustedProfile> rules = detectionEngine.getTrustedProfiles();
+                List<APHistory.AccessPointRecord> liveAir = coordinator.getLiveAirspaceRecords();
+                for (Map<String, Object> obs : observations) {
+                    AccessPoint ap = new AccessPoint();
+                    ap.setSsid(String.valueOf(obs.getOrDefault("ssid", "")));
+                    ap.setBssid(String.valueOf(obs.getOrDefault("bssid", "")));
+                    ap.setRssi(((Number) obs.getOrDefault("rssi", -70)).intValue());
+                    ap.setChannel(((Number) obs.getOrDefault("channel", 1)).intValue());
+                    ap.setEncryption(String.valueOf(obs.getOrDefault("encryption", "SECURED")));
+                    ap.setSource(String.valueOf(obs.getOrDefault("source", "REAL")));
+                    AiThreatEngine.AiAssessment ai = aiThreatEngine.assess(ap, rules, liveAir);
+                    obs.put("aiRiskScore", ai.riskScore());
+                    obs.put("aiVerdict", ai.verdict());
+                    obs.put("aiReason", ai.topReason());
+                }
                 sendJson(exchange, 200, observations);
             } catch (SQLException e) {
                 e.printStackTrace();
@@ -164,6 +201,7 @@ public class RogueEyeServer {
 
         // API: DETECTION EVENTS
         server.createContext("/api/events", exchange -> {
+            if (handleCorsPreflight(exchange)) return;
             if (!exchange.getRequestMethod().equalsIgnoreCase("GET")) {
                 sendResponse(exchange, 405, "GET required");
                 return;
@@ -180,17 +218,195 @@ public class RogueEyeServer {
             }
         });
 
-        // API: TRUSTED PROFILES
+        // API: TRUSTED RULE BOOK (GET / POST / DELETE)
         server.createContext("/api/trusted", exchange -> {
-            if (!exchange.getRequestMethod().equalsIgnoreCase("GET")) {
+            if (handleCorsPreflight(exchange)) return;
+            String method = exchange.getRequestMethod().toUpperCase(Locale.ROOT);
+            if ("GET".equals(method)) {
+                sendJson(exchange, 200, detectionEngine.getPublicProfilesAsMaps());
+                return;
+            }
+            if ("POST".equals(method)) {
+                try {
+                    byte[] body = exchange.getRequestBody().readNBytes(8193);
+                    @SuppressWarnings("unchecked")
+                    Map<String, Object> req = mapper.readValue(body, Map.class);
+                    String ssid = String.valueOf(req.getOrDefault("ssid", "")).trim();
+                    String bssid = String.valueOf(req.getOrDefault("bssid", "")).trim();
+                    String enc = String.valueOf(req.getOrDefault("expectedEncryption", "SECURED")).trim();
+                    boolean allowMesh = Boolean.parseBoolean(String.valueOf(req.getOrDefault("allowMeshSiblings", false)));
+                    String passphrase = String.valueOf(req.getOrDefault("passphrase", ""));
+                    boolean autoConnect = !req.containsKey("autoConnect") || Boolean.parseBoolean(String.valueOf(req.get("autoConnect")));
+                    int maxAiRisk = req.containsKey("maxAiRisk") ? ((Number) req.get("maxAiRisk")).intValue() : 45;
+                    boolean enabled = !req.containsKey("enabled") || Boolean.parseBoolean(String.valueOf(req.get("enabled")));
+
+                    detectionEngine.upsertGatewayRule(ssid, bssid, enc, allowMesh, passphrase, autoConnect, maxAiRisk, enabled);
+                    fleetManager.incrementPolicyVersion();
+
+                    int synced = 0;
+                    Esp32SerialService serial = this.serialService;
+                    if (serial != null && serial.isConnected()) {
+                        synced = serial.syncRulesToEsp32(detectionEngine.getTrustedProfiles());
+                    }
+                    sendJson(exchange, 200, Map.of(
+                            "status", "SAVED",
+                            "syncedToEsp32", synced > 0,
+                            "rules", detectionEngine.getPublicProfilesAsMaps()
+                    ));
+                } catch (Exception e) {
+                    sendJson(exchange, 400, Map.of("error", e.getMessage() == null ? "Invalid rule payload" : e.getMessage()));
+                }
+                return;
+            }
+            if ("DELETE".equals(method)) {
+                try {
+                    Map<String, String> params = parseQueryParams(exchange.getRequestURI().getRawQuery());
+                    String ssid = params.getOrDefault("ssid", "");
+                    String bssid = params.getOrDefault("bssid", "");
+                    if (ssid.isBlank()) {
+                        byte[] body = exchange.getRequestBody().readNBytes(4096);
+                        if (body.length > 0) {
+                            @SuppressWarnings("unchecked")
+                            Map<String, Object> req = mapper.readValue(body, Map.class);
+                            ssid = String.valueOf(req.getOrDefault("ssid", "")).trim();
+                            bssid = String.valueOf(req.getOrDefault("bssid", "")).trim();
+                        }
+                    }
+                    boolean removed = detectionEngine.removeTrustedProfile(ssid, bssid);
+                    if (removed) {
+                        fleetManager.incrementPolicyVersion();
+                        Esp32SerialService serial = this.serialService;
+                        if (serial != null && serial.isConnected()) {
+                            serial.sendCommand("CMD:RULE_DEL|" + ssid + "|" + DetectionEngine.normalizeBssid(bssid));
+                        }
+                    }
+                    sendJson(exchange, 200, Map.of("status", removed ? "DELETED" : "NOT_FOUND"));
+                } catch (Exception e) {
+                    sendJson(exchange, 400, Map.of("error", "Invalid delete request"));
+                }
+                return;
+            }
+            sendResponse(exchange, 405, "GET, POST, or DELETE required");
+        });
+
+        // API: ESP32-S3 ZERO-TRUST GATEWAY & 16x2 LCD STATUS
+        server.createContext("/api/gateway/status", exchange -> {
+            if (handleCorsPreflight(exchange)) return;
+            if (!"GET".equalsIgnoreCase(exchange.getRequestMethod())) {
                 sendResponse(exchange, 405, "GET required");
                 return;
             }
-            sendJson(exchange, 200, detectionEngine.getTrustedProfiles());
+            Esp32SerialService serial = this.serialService;
+            Map<String, Object> payload = new LinkedHashMap<>();
+            if (serial != null) {
+                payload.putAll(serial.getGatewayStatus());
+                payload.put("recentLogs", serial.getRecentLogs());
+                payload.put("edgeAiScores", serial.getLatestAiScores());
+                payload.put("availablePorts", serial.getAvailablePorts());
+            } else {
+                payload.put("connected", false);
+                payload.put("apSsid", "RogueEye-Gateway");
+                payload.put("apIp", "192.168.4.1");
+                payload.put("uplinkState", "SERVER_ONLY");
+                payload.put("naptActive", false);
+                payload.put("lcdLine1", "Docker / Headless");
+                payload.put("lcdLine2", "No Local COM Port");
+                payload.put("recentLogs", List.of());
+            }
+            payload.put("storageMode", databaseStorage.getStorageMode());
+            payload.put("policyVersion", fleetManager.getPolicyVersion());
+            sendJson(exchange, 200, payload);
+        });
+
+        // API: ESP32-S3 GATEWAY & 16x2 LCD COMMANDS
+        server.createContext("/api/gateway/command", exchange -> {
+            if (handleCorsPreflight(exchange)) return;
+            if (!"POST".equalsIgnoreCase(exchange.getRequestMethod())) {
+                sendResponse(exchange, 405, "POST required");
+                return;
+            }
+            try {
+                byte[] body = exchange.getRequestBody().readNBytes(4097);
+                @SuppressWarnings("unchecked")
+                Map<String, Object> req = mapper.readValue(body, Map.class);
+                String cmd = String.valueOf(req.getOrDefault("command", "")).trim().toUpperCase(Locale.ROOT);
+                Esp32SerialService serial = this.serialService;
+                if (serial == null || !serial.isConnected()) {
+                    sendJson(exchange, 200, Map.of("ok", false, "message", "ESP32-S3 serial port is not connected."));
+                    return;
+                }
+                boolean ok = false;
+                String msg = "";
+                switch (cmd) {
+                    case "SCAN_NOW" -> { ok = serial.sendCommand("CMD:SCAN_NOW"); msg = "Triggered immediate 2.4 GHz airspace scan."; }
+                    case "CONNECT_NOW" -> { ok = serial.sendCommand("CMD:CONNECT_NOW"); msg = "Triggered rule-verified uplink evaluation."; }
+                    case "DISCONNECT_UPLINK" -> { ok = serial.sendCommand("CMD:DISCONNECT_UPLINK"); msg = "Cut upstream NAPT uplink."; }
+                    case "STATUS" -> { ok = serial.sendCommand("CMD:STATUS"); msg = "Requested live gateway status."; }
+                    case "SYNC_RULES" -> {
+                        int count = serial.syncRulesToEsp32(detectionEngine.getTrustedProfiles());
+                        ok = true;
+                        msg = "Synced " + count + " trusted rule(s) to ESP32 NVS.";
+                    }
+                    case "STRICT_ON" -> { ok = serial.sendCommand("CMD:STRICT|1"); msg = "Zero-Trust Strict mode enabled."; }
+                    case "STRICT_OFF" -> { ok = serial.sendCommand("CMD:STRICT|0"); msg = "Zero-Trust Strict mode paused."; }
+                    case "LCD_MSG" -> {
+                        String l1 = String.valueOf(req.getOrDefault("line1", "RogueEye AI")).replace("|", "/");
+                        String l2 = String.valueOf(req.getOrDefault("line2", "Gateway Active")).replace("|", "/");
+                        ok = serial.sendCommand("CMD:LCD_MSG|" + l1 + "|" + l2);
+                        msg = "Sent message to 16x2 I2C LCD.";
+                    }
+                    default -> msg = "Unknown command: " + cmd;
+                }
+                sendJson(exchange, 200, Map.of("ok", ok, "message", msg, "gatewayStatus", serial.getGatewayStatus()));
+            } catch (Exception e) {
+                sendJson(exchange, 400, Map.of("ok", false, "message", "Invalid gateway command payload"));
+            }
+        });
+
+        // API: EXPLAINABLE AI AIRSPACE ANALYSIS
+        server.createContext("/api/ai/analysis", exchange -> {
+            if (handleCorsPreflight(exchange)) return;
+            if (!"GET".equalsIgnoreCase(exchange.getRequestMethod())) {
+                sendResponse(exchange, 405, "GET required");
+                return;
+            }
+            Esp32SerialService serial = this.serialService;
+            Map<String, Object> gw = serial != null ? serial.getGatewayStatus() : Map.of("naptActive", false);
+            Map<String, Object> report = aiThreatEngine.analyzeAirspace(
+                    coordinator.getLiveAirspaceRecords(),
+                    detectionEngine.getTrustedProfiles(),
+                    gw
+            );
+            sendJson(exchange, 200, report);
+        });
+
+        // API: INTERACTIVE AI SECURITY ADVISOR
+        server.createContext("/api/ai/ask", exchange -> {
+            if (handleCorsPreflight(exchange)) return;
+            if (!"POST".equalsIgnoreCase(exchange.getRequestMethod())) {
+                sendResponse(exchange, 405, "POST required");
+                return;
+            }
+            try {
+                byte[] body = exchange.getRequestBody().readNBytes(4097);
+                @SuppressWarnings("unchecked")
+                Map<String, Object> req = mapper.readValue(body, Map.class);
+                String question = String.valueOf(req.getOrDefault("question", "")).trim();
+                Esp32SerialService serial = this.serialService;
+                Map<String, Object> gw = serial != null ? serial.getGatewayStatus() : Map.of("naptActive", false);
+                List<DetectionEngine.TrustedProfile> rules = detectionEngine.getTrustedProfiles();
+                Map<String, Object> report = aiThreatEngine.analyzeAirspace(
+                        coordinator.getLiveAirspaceRecords(), rules, gw);
+                String answer = aiThreatEngine.answerQuestion(question, report, rules, gw);
+                sendJson(exchange, 200, Map.of("answer", answer, "report", report));
+            } catch (Exception e) {
+                sendJson(exchange, 400, Map.of("error", "Invalid AI query payload"));
+            }
         });
 
         // API: CENTRAL POLICY FOR MULTI-DEVICE CLIENT AGENTS
         server.createContext("/api/policy", exchange -> {
+            if (handleCorsPreflight(exchange)) return;
             if (!exchange.getRequestMethod().equalsIgnoreCase("GET")) {
                 sendResponse(exchange, 405, "GET required");
                 return;
@@ -199,7 +415,7 @@ public class RogueEyeServer {
             Map<String, Object> policy = new LinkedHashMap<>();
             policy.put("policyVersion", fleetManager.getPolicyVersion());
             policy.put("activeGuardEnabled", guardOn);
-            policy.put("trustedProfiles", detectionEngine.getTrustedProfiles());
+            policy.put("trustedProfiles", detectionEngine.getPublicProfilesAsMaps());
             sendJson(exchange, 200, policy);
         });
 
@@ -260,6 +476,7 @@ public class RogueEyeServer {
 
         // API: FLEET DEVICES LIST
         server.createContext("/api/agents", exchange -> {
+            if (handleCorsPreflight(exchange)) return;
             if (!exchange.getRequestMethod().equalsIgnoreCase("GET")) {
                 sendResponse(exchange, 405, "GET required");
                 return;
@@ -324,8 +541,7 @@ public class RogueEyeServer {
         server.createContext("/", exchange -> {
             String path = exchange.getRequestURI().getPath();
             if ("/".equals(path) || path.isEmpty()) {
-                String baseUrl = resolveBaseUrl(exchange);
-                sendHtml(exchange, 200, buildConnectPortalHtml(baseUrl));
+                serveWebDashboard(exchange);
             } else {
                 sendResponse(exchange, 404, "Not found");
             }
@@ -376,10 +592,13 @@ public class RogueEyeServer {
             }
         });
 
-        // PURE JAVA NOTICE ON /dashboard
+        // SERVE WEB CONTROL CENTER ON /dashboard
         server.createContext("/dashboard", exchange -> {
-            sendResponse(exchange, 200,
-                    "RogueEye now runs as a 100% Pure JavaFX Security Control Center application. Open /connect to enroll Windows laptops or mobile phones.");
+            if (!exchange.getRequestMethod().equalsIgnoreCase("GET")) {
+                sendResponse(exchange, 405, "GET required");
+                return;
+            }
+            serveWebDashboard(exchange);
         });
 
         server.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
@@ -404,14 +623,74 @@ public class RogueEyeServer {
             APHistory history = new APHistory();
             DatabaseStorage storage = new DatabaseStorage();
             ObservationCoordinator coordinator = new ObservationCoordinator(engine, history, storage);
+            EndpointFleetManager fleet = new EndpointFleetManager();
+            WifiProtectionService protection = new WifiProtectionService(coordinator);
+            coordinator.setProtectionService(protection);
 
-            RogueEyeServer server = new RogueEyeServer(coordinator);
+            Esp32SerialService serial = new Esp32SerialService(coordinator);
+            serial.setRuleSupplier(engine::getTrustedProfiles);
+
+            String autoSerial = System.getenv("ROGUEEYE_SERIAL_AUTO");
+            if (autoSerial == null || !"false".equalsIgnoreCase(autoSerial.trim())) {
+                String port = System.getenv("ROGUEEYE_SERIAL_PORT");
+                if (port == null || port.isBlank()) {
+                    port = serial.autoDetectEsp32Port();
+                }
+                if (port != null && !port.isBlank()) {
+                    boolean opened = serial.connect(port);
+                    System.out.println("ESP32-S3 Serial Auto-Connect (" + port + "): " + (opened ? "CONNECTED" : "UNAVAILABLE"));
+                }
+            }
+
+            RogueEyeServer server = new RogueEyeServer(coordinator, fleet, protection);
+            server.setSerialService(serial);
             server.start();
-            System.out.println("RogueEye HTTP Server started on port " + PORT);
+            System.out.println("RogueEye HTTP Server started on port " + PORT + " (Storage=" + storage.getStorageMode() + ")");
         } catch (IOException e) {
             System.out.println("Server failed to start.");
             e.printStackTrace();
         }
+    }
+
+    private static void serveWebDashboard(HttpExchange exchange) throws IOException {
+        Path dashPath = Path.of("docs", "index.html");
+        if (Files.exists(dashPath)) {
+            sendHtml(exchange, 200, Files.readString(dashPath, StandardCharsets.UTF_8));
+        } else {
+            sendHtml(exchange, 200, buildConnectPortalHtml(resolveBaseUrl(exchange)));
+        }
+    }
+
+    private static void addCorsHeaders(HttpExchange exchange) {
+        exchange.getResponseHeaders().set("Access-Control-Allow-Origin", "*");
+        exchange.getResponseHeaders().set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
+        exchange.getResponseHeaders().set("Access-Control-Allow-Headers", "Content-Type");
+    }
+
+    private static boolean handleCorsPreflight(HttpExchange exchange) throws IOException {
+        addCorsHeaders(exchange);
+        if ("OPTIONS".equalsIgnoreCase(exchange.getRequestMethod())) {
+            exchange.sendResponseHeaders(204, -1);
+            exchange.close();
+            return true;
+        }
+        return false;
+    }
+
+    private static Map<String, String> parseQueryParams(String query) {
+        Map<String, String> map = new LinkedHashMap<>();
+        if (query == null || query.isBlank()) {
+            return map;
+        }
+        for (String param : query.split("&")) {
+            String[] kv = param.split("=", 2);
+            if (kv.length >= 1 && !kv[0].isBlank()) {
+                String k = URLDecoder.decode(kv[0], StandardCharsets.UTF_8);
+                String v = kv.length == 2 ? URLDecoder.decode(kv[1], StandardCharsets.UTF_8) : "";
+                map.put(k, v);
+            }
+        }
+        return map;
     }
 
     private static int getLimit(HttpExchange exchange, int defaultLimit) {
@@ -434,6 +713,7 @@ public class RogueEyeServer {
 
     private static void sendJson(HttpExchange exchange, int status, Object data)
             throws IOException {
+        addCorsHeaders(exchange);
         byte[] response = mapper.writeValueAsBytes(data);
         exchange.getResponseHeaders().set("Content-Type", "application/json; charset=UTF-8");
         exchange.getResponseHeaders().set("Cache-Control", "no-store");
@@ -508,7 +788,7 @@ public class RogueEyeServer {
                   <div class="hdr">
                     <div class="badge">ROGUEEYE CONTROLLER</div>
                     <h1>Connect Your Device</h1>
-                    <p class="sub">Zero-install onboarding for Windows laptops &amp; mobile phones</p>
+                    <p class="sub">Zero-install onboarding for Windows laptops &amp; mobile phones &middot; <a href="/dashboard" style="color:#38bdf8">Open Web Control Center</a></p>
                   </div>
 
                   <div class="card">

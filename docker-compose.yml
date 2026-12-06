@@ -32,6 +32,10 @@ services:
       ROGUEEYE_DB_URL: jdbc:mysql://mysql:3306/rogueeye?allowPublicKeyRetrieval=true&useSSL=false
       ROGUEEYE_DB_USER: ${ROGUEEYE_DB_USER:-rogueeye}
       ROGUEEYE_DB_PASSWORD: ${ROGUEEYE_DB_PASSWORD:-rogueeye_pass}
+      ROGUEEYE_SERIAL_AUTO: ${ROGUEEYE_SERIAL_AUTO:-false}
+    # Optional Linux USB serial passthrough for ESP32-S3:
+    # devices:
+    #   - "/dev/ttyUSB0:/dev/ttyUSB0"
     ports:
       - "8080:8080"
     volumes:

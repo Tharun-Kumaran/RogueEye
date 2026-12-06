@@ -1,30 +1,30 @@
-# RogueEye ESP32-S3 Trusted AP & 2.4 GHz Scanner Firmware
+# RogueEye ESP32-S3 Zero-Trust Wi-Fi Gateway, Edge AI & 16x2 LCD Firmware
 
-## Purpose
-Used for the **Routerless Physical Evil Twin Demonstration** where:
-- **ESP32-S3 N16R8** broadcasts the legitimate trusted AP (`ROGUEEYE_LAB`, WPA2-PSK, real factory-burned Espressif SoftAP MAC) at reduced TX power (`8.5 dBm`).
-- **Android phone** broadcasts the Rogue Evil Twin AP (`ROGUEEYE_LAB`, WPA2-PSK, 2.4 GHz, same password, different BSSID) at full power near the Windows laptop.
-- **Windows laptop** runs RogueEye Controller + MySQL and connects to the Android hotspot.
+## Role in the Client-Server-Gateway Architecture
+Instead of connecting laptops or mobile phones directly to untrusted surrounding Wi-Fi networks:
+1. Client devices connect to the ESP32-S3 SoftAP (`RogueEye-Gateway` / password `RogueEye123`, gateway IP `192.168.4.1`).
+2. The ESP32-S3 scans surrounding 2.4 GHz access points and runs an **On-Device 6-Signal Edge AI Threat Scorer (0-100)** against its **NVS Persistent Rule Book** (`Preferences` namespace `"re_rules"`).
+3. Only when an AP matches an approved rule (`SAFE_TRUSTED`, BSSID/security verified, AI risk <= threshold) and has valid credentials/OPEN policy does the ESP32 connect upstream STA pinned to that exact BSSID/channel and enable LWIP **NAPT** (`WiFi.AP.enableNAPT(true)`).
+4. Any Evil Twin, lookalike SSID, security downgrade, or rule removal immediately disables NAPT (`WiFi.AP.enableNAPT(false)`) and triggers a priority **16x2 I2C LCD Threat Interrupt**.
 
-## Arduino IDE Flashing Instructions (ESP32-S3 N16R8)
-1. Install **ESP32 by Espressif Systems** (v2.0.14+ or v3.x) via **Tools → Board → Boards Manager**.
-2. Open `rogueeye_esp32s3_trusted_ap.ino` in Arduino IDE.
-3. Configure **Tools**:
-   - **Board:** `ESP32S3 Dev Module`
-   - **Port:** Select your ESP32-S3 USB-UART port (e.g., `COM5` CH343)
-   - **Upload Speed:** `921600` (or `460800` if flaky)
-   - **Flash Size:** `16MB (128Mb)`
-   - **PSRAM:** `OPI PSRAM`
-   - **USB CDC On Boot:** `Disabled` when using the dedicated CH343 UART USB port (`COM5`), or `Enabled` if using the native USB-OTG port.
-4. Click **Upload**.
-5. **Close Arduino Serial Monitor** after verifying output so `COM5` is free for RogueEye!
+## 16x2 I2C Character LCD Wiring (PCF8574 Backpack)
+| LCD Pin | ESP32-S3 Pin |
+| --- | --- |
+| `GND` | `GND` |
+| `VCC` | `5V` (or `3.3V` depending on backpack) |
+| `SDA` | `GPIO 8` |
+| `SCL` | `GPIO 9` |
 
-## Serial Output Distinction
-- **`[ESP32-LOCAL-SOFTAP]`** — The ESP32-S3's own real transmitting SoftAP (`WiFi.softAPmacAddress()`), reported locally with reference RSSI `-35 dBm`.
-- **`[ESP32-OTA-SCAN]`** — Genuine over-the-air 2.4 GHz scan results from `WiFi.scanNetworks()` (includes the Android phone's `ROGUEEYE_LAB` hotspot and any nearby 2.4 GHz APs).
-- **`[ESP32-LOCAL-SOFTAP-META]`** — Machine-readable identity line allowing RogueEye's **ESP32 Serial** tab to register the ESP32 SoftAP BSSID as trusted in 1 click without connecting Windows to the ESP32 AP.
+- Auto-detects I2C address (`0x27` / `0x3F`).
+- Displays 4 rotating telemetry screens every 3.5s (Gateway Uplink, Airspace & Clients, Edge AI & Rule Book, Client Connect Info) plus a priority 6s blinking Threat Interrupt on Evil Twin / high-risk detection.
 
-## Known Radio Limitations
-- **2.4 GHz only:** ESP32-S3 cannot scan 5 GHz hotspots; ensure the Android hotspot is set to **2.4 GHz**.
-- **Single-radio `WIFI_AP_STA` jitter:** During each 6-second scan (~1.5s channel sweep), SoftAP beacons pause briefly. This does not affect the demonstration because the Windows laptop connects to the Android hotspot rather than the ESP32 SoftAP.
-- **Channel matching happens at boot:** Turn ON the Android hotspot *before* pressing Reset on the ESP32-S3 if you want the SoftAP to auto-match the Android hotspot's exact channel.
+## Flashing with Arduino CLI (`esp32:esp32:esp32s3`)
+```powershell
+$acli = "$env:LOCALAPPDATA\Programs\Arduino IDE\resources\app\lib\backend\resources\arduino-cli.exe"
+& $acli compile --fqbn esp32:esp32:esp32s3 firmware/rogueeye_esp32s3_trusted_ap
+& $acli upload -p COM5 --fqbn esp32:esp32:esp32s3 firmware/rogueeye_esp32s3_trusted_ap
+```
+
+## Bidirectional Serial Protocol (`115200` baud)
+- **Outbound telemetry:** `SCAN N`, `[ESP32-LOCAL-SOFTAP-META]`, `[ESP32-LOCAL-SOFTAP]`, `[ESP32-OTA-SCAN]` (5-line `SSID/BSSID/RSSI/Channel/Encryption`), `[ESP32-AI-SCORE]`, `[ESP32-GW-STATUS]`, `[ESP32-RULE-ACK]`.
+- **Inbound commands:** `CMD:STATUS`, `CMD:SCAN_NOW`, `CMD:CONNECT_NOW`, `CMD:DISCONNECT_UPLINK`, `CMD:RULE_CLEAR`, `CMD:RULE_ADD|ssid|bssid|enc|mesh|maxRisk|pass`, `CMD:RULE_DEL|ssid|bssid`, `CMD:STRICT|0|1`, `CMD:LCD_MSG|line1|line2`.

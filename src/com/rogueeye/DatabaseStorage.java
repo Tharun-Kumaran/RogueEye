@@ -5,18 +5,41 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Timestamp;
+import java.time.LocalDateTime;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 
 public class DatabaseStorage {
 
     private static final long EVENT_DEDUP_COOLDOWN_MS = 60_000L;
     private final ConcurrentHashMap<String, Long> recentWarningEvents =
             new ConcurrentHashMap<>();
+
+    private volatile String storageMode = "MYSQL";
+    private final AtomicLong memoryObsSeq = new AtomicLong(1);
+    private final AtomicLong memoryEvtSeq = new AtomicLong(1);
+    private final Set<String> memoryUniqueAps = ConcurrentHashMap.newKeySet();
+    private final Deque<Map<String, Object>> memoryObservations = new ArrayDeque<>(512);
+    private final Deque<Map<String, Object>> memoryEvents = new ArrayDeque<>(256);
+    private final AtomicLong memTotalObs = new AtomicLong(0);
+    private final AtomicLong memRealObs = new AtomicLong(0);
+    private final AtomicLong memTestObs = new AtomicLong(0);
+    private final AtomicLong memTrustedObs = new AtomicLong(0);
+    private final AtomicLong memNormalObs = new AtomicLong(0);
+    private final AtomicLong memSuspiciousObs = new AtomicLong(0);
+    private final AtomicLong memPreventedEvents = new AtomicLong(0);
+
+    public String getStorageMode() {
+        return storageMode;
+    }
 
     // ==========================================
     // SAVE WIFI OBSERVATION
@@ -133,6 +156,8 @@ public class DatabaseStorage {
 
                 // Step 5: Commit transaction
                 connection.commit();
+                storageMode = "MYSQL";
+                recordMemoryObservation(ap, cleanSsid, cleanBssid, cleanEnc, cleanResult, cleanSource, false);
                 return observationId;
 
             } catch (SQLException e) {
@@ -141,6 +166,80 @@ public class DatabaseStorage {
             } finally {
                 connection.setAutoCommit(true);
             }
+        } catch (SQLException dbUnavailable) {
+            storageMode = "MEMORY_FALLBACK";
+            return recordMemoryObservation(ap, cleanSsid, cleanBssid, cleanEnc, cleanResult, cleanSource, true);
+        }
+    }
+
+    private long recordMemoryObservation(
+            AccessPoint ap,
+            String cleanSsid,
+            String cleanBssid,
+            String cleanEnc,
+            String cleanResult,
+            String cleanSource,
+            boolean generateEvent) {
+        long obsId = memoryObsSeq.getAndIncrement();
+        memoryUniqueAps.add(cleanBssid + "|" + cleanSsid);
+        memTotalObs.incrementAndGet();
+        if ("REAL".equalsIgnoreCase(cleanSource) || "HOST_GUARD".equalsIgnoreCase(cleanSource) || "ESP32_AP".equalsIgnoreCase(cleanSource)) {
+            memRealObs.incrementAndGet();
+        } else {
+            memTestObs.incrementAndGet();
+        }
+        if (cleanResult != null) {
+            if (cleanResult.startsWith("TRUSTED")) memTrustedObs.incrementAndGet();
+            else if (cleanResult.startsWith("WARNING")) memSuspiciousObs.incrementAndGet();
+            else memNormalObs.incrementAndGet();
+        }
+
+        Map<String, Object> row = new LinkedHashMap<>();
+        row.put("observationId", obsId);
+        row.put("ssid", cleanSsid);
+        row.put("bssid", cleanBssid);
+        row.put("rssi", ap.getRssi());
+        row.put("channel", ap.getChannel());
+        row.put("encryption", cleanEnc);
+        row.put("detectionResult", cleanResult);
+        row.put("source", cleanSource);
+        row.put("observedAt", LocalDateTime.now().toString());
+        synchronized (memoryObservations) {
+            if (memoryObservations.size() >= 300) {
+                memoryObservations.removeLast();
+            }
+            memoryObservations.addFirst(row);
+        }
+
+        if (generateEvent && cleanResult != null && cleanResult.startsWith("WARNING - Potential Evil Twin")) {
+            String eventKey = cleanSsid + "|" + cleanBssid;
+            long nowMs = System.currentTimeMillis();
+            Long prevMs = recentWarningEvents.get(eventKey);
+            if (prevMs == null || (nowMs - prevMs) >= EVENT_DEDUP_COOLDOWN_MS) {
+                recentWarningEvents.put(eventKey, nowMs);
+                recordMemoryEvent(cleanSsid, cleanBssid, "POTENTIAL_EVIL_TWIN", "HIGH", cleanResult);
+            }
+        }
+        return obsId;
+    }
+
+    private void recordMemoryEvent(String ssid, String bssid, String eventType, String severity, String message) {
+        if (eventType != null && (eventType.contains("PREVENTED") || eventType.contains("LOCKDOWN"))) {
+            memPreventedEvents.incrementAndGet();
+        }
+        Map<String, Object> ev = new LinkedHashMap<>();
+        ev.put("eventId", memoryEvtSeq.getAndIncrement());
+        ev.put("eventType", eventType);
+        ev.put("severity", severity);
+        ev.put("message", message);
+        ev.put("ssid", ssid);
+        ev.put("bssid", bssid);
+        ev.put("createdAt", LocalDateTime.now().toString());
+        synchronized (memoryEvents) {
+            if (memoryEvents.size() >= 150) {
+                memoryEvents.removeLast();
+            }
+            memoryEvents.addFirst(ev);
         }
     }
 
@@ -168,6 +267,10 @@ public class DatabaseStorage {
             ps.setString(3, truncate(severity, 30));
             ps.setString(4, truncate(message, 255));
             ps.executeUpdate();
+            storageMode = "MYSQL";
+        } catch (SQLException dbUnavailable) {
+            storageMode = "MEMORY_FALLBACK";
+            recordMemoryEvent("ROGUEEYE", "LOCAL", eventType, severity, message);
         }
     }
 
@@ -247,6 +350,17 @@ public class DatabaseStorage {
                     stats.put("preventedEvents", rs.getLong("prevented_events"));
                 }
             }
+            storageMode = "MYSQL";
+        } catch (SQLException dbUnavailable) {
+            storageMode = "MEMORY_FALLBACK";
+            stats.put("totalObservations", memTotalObs.get());
+            stats.put("realObservations", memRealObs.get());
+            stats.put("testObservations", memTestObs.get());
+            stats.put("trustedObservations", memTrustedObs.get());
+            stats.put("normalObservations", memNormalObs.get());
+            stats.put("suspiciousObservations", memSuspiciousObs.get());
+            stats.put("totalAccessPoints", (long) memoryUniqueAps.size());
+            stats.put("preventedEvents", memPreventedEvents.get());
         }
 
         return stats;
@@ -300,6 +414,16 @@ public class DatabaseStorage {
                     Timestamp timestamp = rs.getTimestamp("observed_at");
                     row.put("observedAt", timestamp == null ? null : timestamp.toString());
 
+                    observations.add(row);
+                }
+            }
+            storageMode = "MYSQL";
+        } catch (SQLException dbUnavailable) {
+            storageMode = "MEMORY_FALLBACK";
+            synchronized (memoryObservations) {
+                int i = 0;
+                for (Map<String, Object> row : memoryObservations) {
+                    if (i++ >= limit) break;
                     observations.add(row);
                 }
             }
@@ -357,6 +481,16 @@ public class DatabaseStorage {
                     events.add(row);
                 }
             }
+            storageMode = "MYSQL";
+        } catch (SQLException dbUnavailable) {
+            storageMode = "MEMORY_FALLBACK";
+            synchronized (memoryEvents) {
+                int i = 0;
+                for (Map<String, Object> row : memoryEvents) {
+                    if (i++ >= limit) break;
+                    events.add(row);
+                }
+            }
         }
 
         return events;
@@ -382,6 +516,17 @@ public class DatabaseStorage {
 
             while (rs.next()) {
                 distribution.put(rs.getInt("channel"), rs.getLong("ap_count"));
+            }
+            storageMode = "MYSQL";
+        } catch (SQLException dbUnavailable) {
+            storageMode = "MEMORY_FALLBACK";
+            synchronized (memoryObservations) {
+                for (Map<String, Object> row : memoryObservations) {
+                    Object chObj = row.get("channel");
+                    if (chObj instanceof Number n && n.intValue() > 0) {
+                        distribution.merge(n.intValue(), 1L, Long::sum);
+                    }
+                }
             }
         }
         return distribution;

@@ -1,42 +1,187 @@
 /*
- * RogueEye ESP32-S3 N16R8 — Routerless Trusted AP & Airspace Scanner Firmware
+ * RogueEye ESP32-S3 N16R8 — Zero-Trust Wi-Fi Gateway, Edge AI & 16x2 I2C LCD HUD
  *
- * Role in Routerless Evil Twin Demonstration:
- *   - Acts as the LEGITIMATE TRUSTED 2.4 GHz Access Point (SSID: ROGUEEYE_LAB)
- *     using the ESP32-S3's real factory-burned SoftAP hardware MAC address.
- *   - Scans 2.4 GHz airspace before activating SoftAP (clean scan-before-SoftAP)
- *     to discover the Android rogue hotspot's channel, BSSID, RSSI, and encryption.
- *   - Starts SoftAP on the matching channel (when feasible) at reduced TX power
- *     so the Android phone hotspot naturally presents a stronger signal to Windows.
- *   - Periodically scans in WIFI_AP_STA mode and emits BOTH:
- *       1. Locally hosted SoftAP self-identity (clearly tagged [ESP32-LOCAL-SOFTAP])
- *       2. Genuine over-the-air scanned APs (clearly tagged [ESP32-OTA-SCAN])
- *     using the exact 5-line RogueEye USB serial protocol at 115200 baud:
- *       SSID:
- *       BSSID:
- *       RSSI:
- *       Channel:
- *       Encryption:
+ * Client-Server-Gateway Architecture:
+ *   1. Laptop / Phone connects to the ESP32-S3 SoftAP ("RogueEye-Gateway" @ 192.168.4.1)
+ *      instead of connecting directly to raw surrounding Wi-Fi.
+ *   2. ESP32-S3 continuously scans 2.4 GHz airspace and evaluates every AP against the
+ *      persistent NVS Rule Book + On-Device 6-Signal Edge AI Threat Scorer (0-100).
+ *   3. Only if an AP is verified SAFE_TRUSTED (BSSID + security + AI risk <= threshold)
+ *      AND has valid credentials (or OPEN rule) does the ESP32 connect upstream STA pinned
+ *      to the exact BSSID/channel and enable LWIP NAPT routing (WiFi.AP.enableNAPT(true)).
+ *   4. Any Evil Twin, lookalike typosquat, encryption downgrade, or rule revocation
+ *      immediately cuts NAPT (WiFi.AP.enableNAPT(false)) and triggers a priority
+ *      16x2 I2C LCD Threat Interrupt + USB Serial / HTTP alerts.
+ *
+ * Hardware:
+ *   - ESP32-S3 N16R8 (CH343 USB-UART @ 115200 baud)
+ *   - 16x2 Character LCD with PCF8574 I2C backpack (SDA = GPIO 8, SCL = GPIO 9, 0x27/0x3F)
  *
  * SAFETY:
- *   - Educational classroom lab ONLY.
- *   - No deauthentication frames, no packet injection, no fabricated BSSIDs.
+ *   - Educational & defensive gateway ONLY. No deauthentication frames, no packet injection.
  */
 
+#include <Arduino.h>
 #include <WiFi.h>
+#include <WebServer.h>
+#include <Wire.h>
+#include <Preferences.h>
+#include <LiquidCrystal_I2C.h>
 #include "esp_wifi.h"
 
-// ==================== CONFIGURABLE LAB SETTINGS ====================
-static const char* LAB_SSID       = "ROGUEEYE_LAB";
-static const char* LAB_WPA2_PASS  = "RogueEyeLab123";  // >= 8 chars; match Android hotspot WPA2 password
-static const int   DEFAULT_CH     = 6;                 // Fallback 2.4 GHz channel if phone hotspot not yet active
-static const unsigned long SCAN_INTERVAL_MS = 6000;    // Periodic scan interval in WIFI_AP_STA mode
-// ===================================================================
+// ==================== HARDWARE & GATEWAY SETTINGS ====================
+static const char* GW_AP_SSID        = "RogueEye-Gateway";
+static const char* GW_AP_PASS        = "RogueEye123";
+static const int   GW_DEFAULT_CH     = 6;
+static const int   LCD_SDA_PIN       = 8;
+static const int   LCD_SCL_PIN       = 9;
+static const int   MAX_RULES         = 12;
+static const int   MAX_SCAN_CACHE    = 32;
+static const unsigned long SCAN_INTERVAL_IDLE_MS   = 8000;
+static const unsigned long SCAN_INTERVAL_UPLINK_MS = 15000;
+static const unsigned long LCD_ROTATE_MS           = 3500;
+static const unsigned long LCD_ALERT_MS            = 6000;
+// =====================================================================
 
-static int activeSoftApChannel = DEFAULT_CH;
+static IPAddress apIp(192, 168, 4, 1);
+static IPAddress apMask(255, 255, 255, 0);
+static IPAddress apLeaseStart(192, 168, 4, 2);
+static IPAddress apDns(8, 8, 8, 8);
+
+struct TrustedRule {
+    String ssid;
+    String bssid;
+    String expectedEnc; // SECURED, OPEN, ANY
+    bool allowMesh;
+    int maxAiRisk;
+    String passphrase;
+    bool enabled;
+};
+
+struct ScannedApInfo {
+    String ssid;
+    String bssid;
+    int rssi;
+    int channel;
+    String encryption;
+    int aiRisk;
+    String classification; // SAFE_TRUSTED, BLOCKED_EVIL_TWIN, BLOCKED_AI_RISK, BLOCKED_UNLISTED
+    String reason;
+    int matchedRuleIdx;
+};
+
+// Custom 5x8 LCD characters (slots 0..3)
+static uint8_t GLYPH_LOCK[8] = {
+    0b01110, 0b10001, 0b10001, 0b11111, 0b11011, 0b11011, 0b11111, 0b00000
+};
+static uint8_t GLYPH_ALERT[8] = {
+    0b00100, 0b01110, 0b01110, 0b01110, 0b01110, 0b00000, 0b00100, 0b00000
+};
+static uint8_t GLYPH_WIFI[8] = {
+    0b00000, 0b01110, 0b10001, 0b00100, 0b01010, 0b00000, 0b00100, 0b00000
+};
+static uint8_t GLYPH_AI[8] = {
+    0b00100, 0b01010, 0b10101, 0b01110, 0b10101, 0b01010, 0b00100, 0b00000
+};
+
+static Preferences prefs;
+static WebServer portalServer(80);
+static LiquidCrystal_I2C* lcd = nullptr;
+static uint8_t lcdAddr = 0;
+
+static TrustedRule rules[MAX_RULES];
+static int ruleCount = 0;
+static bool strictZeroTrust = true;
+
+static ScannedApInfo scanCache[MAX_SCAN_CACHE];
+static int scanCacheCount = 0;
+
 static String softApBssid = "";
+static int activeApChannel = GW_DEFAULT_CH;
 static unsigned long scanCounter = 0;
 static unsigned long lastScanMs = 0;
+static bool scanRequestedNow = false;
+static bool connectRequestedNow = false;
+
+// Uplink / NAPT state
+static volatile bool staConnecting = false;
+static volatile bool staConnected = false;
+static volatile bool staApprovedByRule = false;
+static volatile bool naptActive = false;
+static String uplinkState = "GUARD_LOCKED"; // GUARD_LOCKED, CONNECTING, SAFE_UPLINK, BLOCKED
+static String targetUplinkSsid = "";
+static String targetUplinkBssid = "";
+static int targetUplinkChannel = 0;
+static int targetUplinkRssi = -99;
+static String upstreamIpStr = "0.0.0.0";
+static unsigned long staConnectStartedMs = 0;
+
+// Telemetry counters for latest scan
+static int lastSafeCount = 0;
+static int lastBlockedCount = 0;
+static int lastThreatCount = 0;
+static int lastMaxAiRisk = 0;
+static String lastThreatSsid = "";
+static String lastThreatReason = "";
+static String lastAlertSignature = "";
+
+// LCD state
+static int lcdPage = 0;
+static unsigned long lastLcdRotateMs = 0;
+static unsigned long lcdAlertUntilMs = 0;
+static String lcdAlertLine0 = "";
+static String lcdAlertLine1 = "";
+static uint8_t lcdAlertIcon = 1;
+static String lastRenderedLine0 = "";
+static String lastRenderedLine1 = "";
+static uint8_t lastRenderedIcon = 255;
+static String currentLcdLine0 = "RogueEye Booting";
+static String currentLcdLine1 = "Init Gateway...";
+static String serialCmdBuf = "";
+
+// Forward declarations
+void updateLcdDisplay(bool force);
+void emitGatewayStatus();
+void evaluateAndControlUplink();
+
+// ==================== UTILITY HELPERS ====================
+String normalizeMac(String mac) {
+    mac.trim();
+    mac.toUpperCase();
+    mac.replace('-', ':');
+    return mac;
+}
+
+bool parseMacBytes(const String& macStr, uint8_t out[6]) {
+    String clean = normalizeMac(macStr);
+    if (clean.length() != 17) return false;
+    int vals[6];
+    if (sscanf(clean.c_str(), "%x:%x:%x:%x:%x:%x",
+               &vals[0], &vals[1], &vals[2], &vals[3], &vals[4], &vals[5]) != 6) {
+        return false;
+    }
+    for (int i = 0; i < 6; i++) out[i] = (uint8_t)vals[i];
+    return true;
+}
+
+bool isLocallyAdministeredMac(const String& bssid) {
+    uint8_t mac[6];
+    if (!parseMacBytes(bssid, mac)) return false;
+    return (mac[0] & 0x02) != 0;
+}
+
+bool isSameDeviceDualBand(const String& a, const String& b) {
+    String ca = normalizeMac(a);
+    String cb = normalizeMac(b);
+    if (ca.length() != 17 || cb.length() != 17) return false;
+    return ca.substring(0, 14).equalsIgnoreCase(cb.substring(0, 14));
+}
+
+String extractOui(const String& bssid) {
+    String c = normalizeMac(bssid);
+    if (c.length() < 8) return "";
+    return c.substring(0, 8);
+}
 
 String authModeToString(wifi_auth_mode_t mode) {
     switch (mode) {
@@ -52,151 +197,1106 @@ String authModeToString(wifi_auth_mode_t mode) {
     }
 }
 
-void emitFiveLineObservation(
-        const String& tag,
-        const String& ssid,
-        const String& bssid,
-        int rssi,
-        int channel,
-        const String& encryption) {
-    Serial.println(tag);
-    Serial.println("SSID: " + ssid);
-    Serial.println("BSSID: " + bssid);
-    Serial.println("RSSI: " + String(rssi) + " dBm");
-    Serial.println("Channel: " + String(channel));
-    Serial.println("Encryption: " + encryption);
+bool isEncryptionMismatched(const String& expected, const String& observed) {
+    if (expected.length() == 0 || expected.equalsIgnoreCase("ANY") || observed.length() == 0) {
+        return false;
+    }
+    bool expOpen = expected.equalsIgnoreCase("OPEN");
+    bool obsOpen = observed.indexOf("OPEN") >= 0;
+    return expOpen != obsOpen;
+}
+
+int levenshteinDistance(const String& s1, const String& s2) {
+    int n = s1.length();
+    int m = s2.length();
+    if (n == 0) return m;
+    if (m == 0) return n;
+    if (n > 32) n = 32;
+    if (m > 32) m = 32;
+    int prev[33];
+    int curr[33];
+    for (int j = 0; j <= m; j++) prev[j] = j;
+    for (int i = 1; i <= n; i++) {
+        curr[0] = i;
+        char c1 = tolower(s1[i - 1]);
+        for (int j = 1; j <= m; j++) {
+            char c2 = tolower(s2[j - 1]);
+            int cost = (c1 == c2) ? 0 : 1;
+            int delCost = prev[j] + 1;
+            int insCost = curr[j - 1] + 1;
+            int subCost = prev[j - 1] + cost;
+            int best = delCost < insCost ? delCost : insCost;
+            if (subCost < best) best = subCost;
+            curr[j] = best;
+        }
+        for (int j = 0; j <= m; j++) prev[j] = curr[j];
+    }
+    return prev[m];
+}
+
+String pad16(const String& s, int width = 16) {
+    String out = s;
+    out.replace('\r', ' ');
+    out.replace('\n', ' ');
+    if ((int)out.length() > width) {
+        out = out.substring(0, width);
+    }
+    while ((int)out.length() < width) {
+        out += ' ';
+    }
+    return out;
+}
+
+String sanitizeToken(String s) {
+    s.replace('|', '/');
+    s.replace('\r', ' ');
+    s.replace('\n', ' ');
+    return s;
+}
+
+String jsonEscape(const String& s) {
+    String out;
+    out.reserve(s.length() + 8);
+    for (size_t i = 0; i < s.length(); i++) {
+        char c = s[i];
+        if (c == '"') out += "\\\"";
+        else if (c == '\\') out += "\\\\";
+        else if (c == '\n') out += "\\n";
+        else if (c == '\r') out += "";
+        else out += c;
+    }
+    return out;
+}
+
+// ==================== 16x2 I2C LCD HUD ====================
+void initLcd() {
+    Wire.begin(LCD_SDA_PIN, LCD_SCL_PIN);
+    Serial.println("[LCD] Scanning I2C bus (SDA=GPIO" + String(LCD_SDA_PIN) + ", SCL=GPIO" + String(LCD_SCL_PIN) + ")...");
+    uint8_t candidates[2] = {0x27, 0x3F};
+    for (uint8_t addr : candidates) {
+        Wire.beginTransmission(addr);
+        if (Wire.endTransmission() == 0) {
+            lcdAddr = addr;
+            break;
+        }
+    }
+    if (lcdAddr == 0) {
+        for (uint8_t addr = 0x20; addr <= 0x3F; addr++) {
+            Wire.beginTransmission(addr);
+            if (Wire.endTransmission() == 0) {
+                lcdAddr = addr;
+                break;
+            }
+        }
+    }
+    if (lcdAddr == 0) {
+        Serial.println("[LCD] No PCF8574 I2C backpack detected; running headless.");
+        return;
+    }
+
+    Serial.println("[LCD] I2C device found at 0x" + String(lcdAddr, HEX));
+    Serial.println("[LCD] Initializing 16x2 LCD at 0x" + String(lcdAddr, HEX) + "...");
+    lcd = new LiquidCrystal_I2C(lcdAddr, 16, 2);
+    lcd->init();
+    Wire.begin(LCD_SDA_PIN, LCD_SCL_PIN); // Re-assert ESP32-S3 pins after LiquidCrystal_I2C::init()
+    lcd->backlight();
+    lcd->createChar(0, GLYPH_LOCK);
+    lcd->createChar(1, GLYPH_ALERT);
+    lcd->createChar(2, GLYPH_WIFI);
+    lcd->createChar(3, GLYPH_AI);
+    lcd->clear();
+    Serial.println("[LCD] Display initialized!");
+}
+
+void writeLcdLines(uint8_t icon0, const String& rawLine0, const String& rawLine1, bool force) {
+    currentLcdLine0 = rawLine0;
+    currentLcdLine1 = rawLine1;
+    if (lcd == nullptr) return;
+
+    String f0 = (icon0 <= 3) ? pad16(rawLine0, 14) : pad16(rawLine0, 16);
+    String f1 = pad16(rawLine1, 16);
+
+    if (!force && icon0 == lastRenderedIcon && f0 == lastRenderedLine0 && f1 == lastRenderedLine1) {
+        return;
+    }
+
+    lcd->setCursor(0, 0);
+    if (icon0 <= 3) {
+        lcd->write(icon0);
+        lcd->print(" ");
+        lcd->print(f0);
+    } else {
+        lcd->print(f0);
+    }
+
+    lcd->setCursor(0, 1);
+    lcd->print(f1);
+
+    lastRenderedIcon = icon0;
+    lastRenderedLine0 = f0;
+    lastRenderedLine1 = f1;
+}
+
+void triggerLcdBanner(uint8_t icon0, const String& l0, const String& l1, bool blinkAlert) {
+    lcdAlertIcon = icon0;
+    lcdAlertLine0 = l0;
+    lcdAlertLine1 = l1;
+    lcdAlertUntilMs = millis() + LCD_ALERT_MS;
+    if (lcd != nullptr && blinkAlert) {
+        for (int i = 0; i < 2; i++) {
+            lcd->noBacklight();
+            delay(85);
+            lcd->backlight();
+            delay(85);
+        }
+    }
+    writeLcdLines(lcdAlertIcon, lcdAlertLine0, lcdAlertLine1, true);
+}
+
+void updateLcdDisplay(bool force) {
+    unsigned long now = millis();
+    if (lcdAlertUntilMs > now) {
+        writeLcdLines(lcdAlertIcon, lcdAlertLine0, lcdAlertLine1, force);
+        return;
+    }
+
+    if (now - lastLcdRotateMs >= LCD_ROTATE_MS) {
+        lastLcdRotateMs = now;
+        lcdPage = (lcdPage + 1) % 4;
+    }
+
+    uint8_t icon = 0;
+    String l0 = "";
+    String l1 = "";
+
+    if (lcdPage == 0) {
+        icon = 0; // Lock
+        if (naptActive && staConnected) {
+            l0 = "SAFE UPLINK";
+            String shortSsid = targetUplinkSsid;
+            if (shortSsid.length() > 11) shortSsid = shortSsid.substring(0, 11);
+            l1 = shortSsid + " " + String(targetUplinkRssi) + "d";
+        } else if (staConnecting) {
+            l0 = "CHECKING RULE";
+            l1 = targetUplinkSsid.substring(0, 16);
+        } else {
+            l0 = "GUARD LOCKED";
+            l1 = "Safe:" + String(lastSafeCount) + " Blk:" + String(lastBlockedCount);
+        }
+    } else if (lcdPage == 1) {
+        icon = 2; // Wi-Fi
+        int clients = WiFi.AP.stationCount();
+        l0 = "APs:" + String(scanCacheCount) + " SAFE:" + String(lastSafeCount);
+        l1 = "BLK:" + String(lastBlockedCount) + " CLI:" + String(clients);
+    } else if (lcdPage == 2) {
+        icon = 3; // AI
+        String lvl = lastMaxAiRisk >= 60 ? "HIGH" : (lastMaxAiRisk >= 35 ? "MED" : "LOW");
+        l0 = "AI:" + lvl + " (" + String(lastMaxAiRisk) + ")";
+        l1 = "RULE:" + String(ruleCount) + " NAPT:" + (naptActive ? "ON" : "OF");
+    } else {
+        icon = 2;
+        l0 = "AP:RogueEye-GW";
+        l1 = "IP:192.168.4.1";
+    }
+
+    writeLcdLines(icon, l0, l1, force);
+}
+
+// ==================== NVS PERSISTENT RULE BOOK ====================
+void saveRulesToNvs() {
+    prefs.begin("re_rules", false);
+    prefs.clear();
+    prefs.putInt("count", ruleCount);
+    prefs.putBool("strict", strictZeroTrust);
+    for (int i = 0; i < ruleCount; i++) {
+        String p = "r" + String(i) + "_";
+        prefs.putString((p + "s").c_str(), rules[i].ssid);
+        prefs.putString((p + "b").c_str(), rules[i].bssid);
+        prefs.putString((p + "e").c_str(), rules[i].expectedEnc);
+        prefs.putBool((p + "m").c_str(), rules[i].allowMesh);
+        prefs.putInt((p + "r").c_str(), rules[i].maxAiRisk);
+        prefs.putString((p + "p").c_str(), rules[i].passphrase);
+        prefs.putBool((p + "en").c_str(), rules[i].enabled);
+    }
+    prefs.end();
+}
+
+void seedDefaultRules() {
+    ruleCount = 1;
+    rules[0].ssid = "Tharun's F16";
+    rules[0].bssid = "D6:28:EB:E8:C5:0D";
+    rules[0].expectedEnc = "SECURED";
+    rules[0].allowMesh = false;
+    rules[0].maxAiRisk = 45;
+    rules[0].passphrase = "";
+    rules[0].enabled = true;
+    saveRulesToNvs();
+}
+
+void loadRulesFromNvs() {
+    prefs.begin("re_rules", true);
+    int cnt = prefs.getInt("count", -1);
+    strictZeroTrust = prefs.getBool("strict", true);
+    if (cnt <= 0) {
+        prefs.end();
+        seedDefaultRules();
+        return;
+    }
+    if (cnt > MAX_RULES) cnt = MAX_RULES;
+    ruleCount = 0;
+    for (int i = 0; i < cnt; i++) {
+        String p = "r" + String(i) + "_";
+        String ssid = prefs.getString((p + "s").c_str(), "");
+        String bssid = normalizeMac(prefs.getString((p + "b").c_str(), ""));
+        if (ssid.length() == 0) continue;
+        rules[ruleCount].ssid = ssid;
+        rules[ruleCount].bssid = bssid;
+        rules[ruleCount].expectedEnc = prefs.getString((p + "e").c_str(), "SECURED");
+        rules[ruleCount].allowMesh = prefs.getBool((p + "m").c_str(), false);
+        rules[ruleCount].maxAiRisk = prefs.getInt((p + "r").c_str(), 45);
+        rules[ruleCount].passphrase = prefs.getString((p + "p").c_str(), "");
+        rules[ruleCount].enabled = prefs.getBool((p + "en").c_str(), true);
+        ruleCount++;
+    }
+    prefs.end();
+    if (ruleCount == 0) {
+        seedDefaultRules();
+    }
+}
+
+bool upsertRule(const String& ssid, const String& bssid, const String& enc,
+                bool allowMesh, int maxRisk, const String& pass, bool enabled) {
+    String cleanSsid = ssid;
+    cleanSsid.trim();
+    if (cleanSsid.length() == 0) return false;
+    String cleanBssid = normalizeMac(bssid);
+    String cleanEnc = enc;
+    cleanEnc.trim();
+    cleanEnc.toUpperCase();
+    if (cleanEnc.length() == 0) cleanEnc = "SECURED";
+    if (maxRisk <= 0 || maxRisk > 100) maxRisk = 45;
+
+    for (int i = 0; i < ruleCount; i++) {
+        if (rules[i].ssid == cleanSsid &&
+            (cleanBssid.length() == 0 || rules[i].bssid == cleanBssid || !allowMesh)) {
+            if (cleanBssid.length() > 0) rules[i].bssid = cleanBssid;
+            rules[i].expectedEnc = cleanEnc;
+            rules[i].allowMesh = allowMesh;
+            rules[i].maxAiRisk = maxRisk;
+            if (pass.length() > 0) rules[i].passphrase = pass;
+            rules[i].enabled = enabled;
+            saveRulesToNvs();
+            return true;
+        }
+    }
+    if (ruleCount >= MAX_RULES) return false;
+    rules[ruleCount].ssid = cleanSsid;
+    rules[ruleCount].bssid = cleanBssid;
+    rules[ruleCount].expectedEnc = cleanEnc;
+    rules[ruleCount].allowMesh = allowMesh;
+    rules[ruleCount].maxAiRisk = maxRisk;
+    rules[ruleCount].passphrase = pass;
+    rules[ruleCount].enabled = enabled;
+    ruleCount++;
+    saveRulesToNvs();
+    return true;
+}
+
+bool deleteRule(const String& ssid, const String& bssid) {
+    String cleanBssid = normalizeMac(bssid);
+    int newCount = 0;
+    bool removed = false;
+    for (int i = 0; i < ruleCount; i++) {
+        bool matchSsid = rules[i].ssid == ssid;
+        bool matchBssid = cleanBssid.length() == 0 || rules[i].bssid == cleanBssid;
+        if (matchSsid && matchBssid) {
+            removed = true;
+            continue;
+        }
+        rules[newCount++] = rules[i];
+    }
+    ruleCount = newCount;
+    if (removed) saveRulesToNvs();
+    return removed;
+}
+
+bool isBssidCurrentlyAuthorized(const String& ssid, const String& bssid) {
+    String nb = normalizeMac(bssid);
+    for (int i = 0; i < ruleCount; i++) {
+        if (!rules[i].enabled) continue;
+        if (rules[i].ssid != ssid) continue;
+        if (rules[i].bssid.length() == 0 || rules[i].bssid == "ANY") return true;
+        if (rules[i].bssid.equalsIgnoreCase(nb)) return true;
+        if (isSameDeviceDualBand(rules[i].bssid, nb)) return true;
+        if (rules[i].allowMesh && !isLocallyAdministeredMac(nb) &&
+            extractOui(rules[i].bssid) == extractOui(nb)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// ==================== ON-DEVICE EDGE AI SCORER ====================
+void evaluateApWithEdgeAi(ScannedApInfo& ap, const String allSsids[], const int allCh[], int totalAps) {
+    int risk = 0;
+    String reasons = "";
+    int matchedIdx = -1;
+    bool sameSsidInRules = false;
+    bool exactOrTwinBssidMatch = false;
+    bool encMismatch = false;
+    bool meshAuthorized = false;
+
+    for (int i = 0; i < ruleCount; i++) {
+        if (!rules[i].enabled) continue;
+        if (rules[i].ssid == ap.ssid) {
+            sameSsidInRules = true;
+            matchedIdx = i;
+            bool bssidMatch = (rules[i].bssid.length() == 0 || rules[i].bssid == "ANY" ||
+                               rules[i].bssid.equalsIgnoreCase(ap.bssid) ||
+                               isSameDeviceDualBand(rules[i].bssid, ap.bssid));
+            bool meshOk = rules[i].allowMesh && !isLocallyAdministeredMac(ap.bssid) &&
+                          extractOui(rules[i].bssid) == extractOui(ap.bssid);
+            bool eMis = isEncryptionMismatched(rules[i].expectedEnc, ap.encryption);
+            if (bssidMatch) exactOrTwinBssidMatch = true;
+            if (meshOk) meshAuthorized = true;
+            if (eMis) encMismatch = true;
+            if ((bssidMatch || meshOk) && !eMis) {
+                matchedIdx = i;
+                break;
+            }
+        }
+    }
+
+    // Signal 1: Evil Twin BSSID Mismatch on a protected SSID (+45)
+    if (sameSsidInRules && !exactOrTwinBssidMatch && !meshAuthorized) {
+        risk += 45;
+        reasons += "EvilTwin BSSID mismatch; ";
+    }
+
+    // Signal 2: Encryption Downgrade or Unlisted Open Wi-Fi (+30 / +20)
+    if (sameSsidInRules && encMismatch) {
+        risk += 30;
+        reasons += "Security downgrade; ";
+    } else if (!sameSsidInRules && ap.encryption == "OPEN") {
+        risk += 20;
+        reasons += "Unencrypted OPEN AP; ";
+    }
+
+    // Signal 3: Locally-Administered / Randomized MAC Spoof (+20 if impersonating/untrusted)
+    if (isLocallyAdministeredMac(ap.bssid) && !exactOrTwinBssidMatch) {
+        risk += sameSsidInRules ? 20 : 12;
+        reasons += "Local-admin MAC; ";
+    }
+
+    // Signal 4: Levenshtein SSID Lookalike / Phishing Lure against trusted SSIDs (+25)
+    if (!sameSsidInRules) {
+        String lowerSsid = ap.ssid;
+        lowerSsid.toLowerCase();
+        for (int i = 0; i < ruleCount; i++) {
+            String tr = rules[i].ssid;
+            String lowerTr = tr;
+            lowerTr.toLowerCase();
+            int dist = levenshteinDistance(ap.ssid, tr);
+            bool lureSuffix = lowerSsid.indexOf(lowerTr) >= 0 &&
+                              (lowerSsid.indexOf("free") >= 0 || lowerSsid.indexOf("guest") >= 0 ||
+                               lowerSsid.indexOf("login") >= 0 || lowerSsid.indexOf("5g") >= 0 ||
+                               lowerSsid.indexOf("wifi") >= 0);
+            if ((dist > 0 && dist <= 2) || lureSuffix) {
+                risk += 25;
+                reasons += "Lookalike of '" + tr + "'; ";
+                break;
+            }
+        }
+    }
+
+    // Signal 5: RSSI Proximity Lure Anomaly (+15)
+    if (!exactOrTwinBssidMatch && !meshAuthorized && ap.rssi >= -44 &&
+        (sameSsidInRules || ap.encryption == "OPEN")) {
+        risk += 15;
+        reasons += "Strong proximity lure (" + String(ap.rssi) + "dBm); ";
+    }
+
+    // Signal 6: Co-Channel Collision on Protected SSID (+10)
+    if (sameSsidInRules) {
+        int sameSsidChCount = 0;
+        for (int k = 0; k < totalAps; k++) {
+            if (allSsids[k] == ap.ssid && allCh[k] == ap.channel) {
+                sameSsidChCount++;
+            }
+        }
+        if (sameSsidChCount > 1) {
+            risk += 10;
+            reasons += "Co-channel collision Ch" + String(ap.channel) + "; ";
+        }
+    }
+
+    if (risk > 100) risk = 100;
+    ap.aiRisk = risk;
+    ap.matchedRuleIdx = matchedIdx;
+
+    if (sameSsidInRules && (exactOrTwinBssidMatch || meshAuthorized) && !encMismatch) {
+        int threshold = (matchedIdx >= 0) ? rules[matchedIdx].maxAiRisk : 45;
+        if (risk <= threshold) {
+            ap.classification = "SAFE_TRUSTED";
+            ap.reason = reasons.length() > 0 ? reasons : "Verified Rule-Book BSSID & Security";
+        } else {
+            ap.classification = "BLOCKED_AI_RISK";
+            ap.reason = reasons;
+        }
+    } else if (sameSsidInRules) {
+        ap.classification = "BLOCKED_EVIL_TWIN";
+        ap.reason = reasons;
+    } else if (risk >= 45) {
+        ap.classification = "BLOCKED_AI_RISK";
+        ap.reason = reasons;
+    } else {
+        ap.classification = "BLOCKED_UNLISTED";
+        ap.reason = reasons.length() > 0 ? reasons : "Not in Trusted Rule Book (Zero-Trust Deny)";
+    }
+}
+
+// ==================== NETWORK EVENT & NAPT GUARD ====================
+void onNetworkEvent(arduino_event_id_t event, arduino_event_info_t info) {
+    switch (event) {
+        case ARDUINO_EVENT_WIFI_STA_CONNECTED:
+            Serial.println("[GW-NET] STA associated to '" + WiFi.SSID() + "' [" + WiFi.BSSIDstr() + "]");
+            break;
+
+        case ARDUINO_EVENT_WIFI_STA_GOT_IP: {
+            String curSsid = WiFi.SSID();
+            String curBssid = normalizeMac(WiFi.BSSIDstr());
+            upstreamIpStr = WiFi.localIP().toString();
+            if (isBssidCurrentlyAuthorized(curSsid, curBssid)) {
+                staConnected = true;
+                staConnecting = false;
+                staApprovedByRule = true;
+                if (WiFi.AP.enableNAPT(true)) {
+                    naptActive = true;
+                    uplinkState = "SAFE_UPLINK";
+                    Serial.println("[GW-NAPT] NAPT ENABLED -> Safe Uplink " + curSsid +
+                                   " [" + curBssid + "] IP=" + upstreamIpStr);
+                    triggerLcdBanner(0, "SAFE UPLINK ON", curSsid.substring(0, 16), false);
+                } else {
+                    naptActive = false;
+                    uplinkState = "NAPT_ERR";
+                    Serial.println("[GW-WARN] WiFi.AP.enableNAPT(true) returned false!");
+                }
+            } else {
+                Serial.println("[GW-BLOCK] Connected BSSID " + curBssid + " failed Zero-Trust check! Disconnecting.");
+                WiFi.AP.enableNAPT(false);
+                naptActive = false;
+                staConnected = false;
+                staConnecting = false;
+                staApprovedByRule = false;
+                uplinkState = "BLOCKED";
+                WiFi.disconnect(false);
+            }
+            emitGatewayStatus();
+            break;
+        }
+
+        case ARDUINO_EVENT_WIFI_STA_LOST_IP:
+        case ARDUINO_EVENT_WIFI_STA_DISCONNECTED:
+            WiFi.AP.enableNAPT(false);
+            naptActive = false;
+            staConnected = false;
+            staApprovedByRule = false;
+            upstreamIpStr = "0.0.0.0";
+            if (!staConnecting) {
+                uplinkState = "GUARD_LOCKED";
+            }
+            Serial.println("[GW-NET] Upstream STA disconnected; NAPT disabled (Zero-Trust Guard Locked).");
+            emitGatewayStatus();
+            break;
+
+        case ARDUINO_EVENT_WIFI_AP_STACONNECTED:
+            Serial.println("[GW-CLIENT] Client device joined RogueEye-Gateway (Total=" +
+                           String(WiFi.AP.stationCount()) + ")");
+            emitGatewayStatus();
+            break;
+
+        case ARDUINO_EVENT_WIFI_AP_STADISCONNECTED:
+            Serial.println("[GW-CLIENT] Client device left RogueEye-Gateway (Total=" +
+                           String(WiFi.AP.stationCount()) + ")");
+            emitGatewayStatus();
+            break;
+
+        default:
+            break;
+    }
+}
+
+void cutUplink(const String& reason) {
+    WiFi.AP.enableNAPT(false);
+    naptActive = false;
+    staConnected = false;
+    staConnecting = false;
+    staApprovedByRule = false;
+    targetUplinkSsid = "";
+    targetUplinkBssid = "";
+    upstreamIpStr = "0.0.0.0";
+    uplinkState = "GUARD_LOCKED";
+    WiFi.disconnect(false);
+    Serial.println("[GW-CUT] Uplink cut (" + reason + ") -> NAPT OFF");
+    emitGatewayStatus();
+    updateLcdDisplay(true);
+}
+
+void evaluateAndControlUplink() {
+    // 1. Verify active uplink is still authorized & safe
+    if (staConnected || naptActive) {
+        String curSsid = WiFi.SSID();
+        String curBssid = normalizeMac(WiFi.BSSIDstr());
+        if (!isBssidCurrentlyAuthorized(curSsid, curBssid)) {
+            cutUplink("Rule revoked or unauthorized BSSID");
+            return;
+        }
+        // Check if an Evil Twin attack was spotted on our active SSID -> alert LCD, keep safe BSSID only if valid
+        for (int i = 0; i < scanCacheCount; i++) {
+            if (scanCache[i].ssid == curSsid && scanCache[i].classification == "BLOCKED_EVIL_TWIN") {
+                Serial.println("[GW-ALERT] Evil Twin detected alongside active safe uplink: " +
+                               scanCache[i].bssid + " (AI=" + String(scanCache[i].aiRisk) + ")");
+            }
+        }
+        return;
+    }
+
+    // Timeout stale connecting attempt after 14s
+    if (staConnecting && (millis() - staConnectStartedMs > 14000)) {
+        staConnecting = false;
+        uplinkState = "GUARD_LOCKED";
+        WiFi.disconnect(false);
+        Serial.println("[GW-WARN] STA uplink attempt timed out.");
+    }
+    if (staConnecting) return;
+
+    // 2. Find strongest SAFE_TRUSTED AP with valid credentials (or OPEN rule)
+    int bestIdx = -1;
+    int bestRssi = -999;
+    for (int i = 0; i < scanCacheCount; i++) {
+        if (scanCache[i].classification != "SAFE_TRUSTED") continue;
+        int rIdx = scanCache[i].matchedRuleIdx;
+        if (rIdx < 0 || rIdx >= ruleCount || !rules[rIdx].enabled) continue;
+        bool isOpen = scanCache[i].encryption == "OPEN";
+        bool hasPass = rules[rIdx].passphrase.length() >= 8;
+        if (!isOpen && !hasPass) continue;
+
+        if (scanCache[i].rssi > bestRssi) {
+            bestRssi = scanCache[i].rssi;
+            bestIdx = i;
+        }
+    }
+
+    if (bestIdx >= 0) {
+        ScannedApInfo& chosen = scanCache[bestIdx];
+        TrustedRule& rule = rules[chosen.matchedRuleIdx];
+        uint8_t bssidBytes[6];
+        bool hasMac = parseMacBytes(chosen.bssid, bssidBytes);
+
+        targetUplinkSsid = chosen.ssid;
+        targetUplinkBssid = chosen.bssid;
+        targetUplinkChannel = chosen.channel;
+        targetUplinkRssi = chosen.rssi;
+        staConnecting = true;
+        staConnectStartedMs = millis();
+        uplinkState = "CONNECTING";
+
+        Serial.println("[GW-CONNECT] Connecting STA pinned to SAFE_TRUSTED '" + chosen.ssid +
+                       "' [" + chosen.bssid + "] Ch=" + String(chosen.channel) +
+                       " AI=" + String(chosen.aiRisk));
+        if (chosen.encryption == "OPEN") {
+            WiFi.begin(chosen.ssid.c_str(), nullptr, chosen.channel, hasMac ? bssidBytes : nullptr, true);
+        } else {
+            WiFi.begin(chosen.ssid.c_str(), rule.passphrase.c_str(), chosen.channel, hasMac ? bssidBytes : nullptr, true);
+        }
+        updateLcdDisplay(true);
+    }
+}
+
+// ==================== AIRSPACE SCANNER + SERIAL TELEMETRY ====================
+void emitLocalSoftApObservation() {
+    if (softApBssid.length() == 0) return;
+    Serial.println("[ESP32-LOCAL-SOFTAP-META] SSID=" + String(GW_AP_SSID)
+            + " BSSID=" + softApBssid
+            + " CH=" + String(activeApChannel)
+            + " ENC=WPA2");
+    Serial.println("[ESP32-LOCAL-SOFTAP]");
+    Serial.println("SSID: " + String(GW_AP_SSID));
+    Serial.println("BSSID: " + softApBssid);
+    Serial.println("RSSI: -35 dBm");
+    Serial.println("Channel: " + String(activeApChannel));
+    Serial.println("Encryption: WPA2");
     Serial.println("---");
 }
 
-void emitLocalSoftApMetadataAndObservation() {
-    if (softApBssid.length() == 0) {
-        return;
-    }
-    // Machine-readable self-identity line for RogueEyeApp 1-click "Register ESP32 SoftAP as Trusted"
-    Serial.println("[ESP32-LOCAL-SOFTAP-META] SSID=" + String(LAB_SSID)
-            + " BSSID=" + softApBssid
-            + " CH=" + String(activeSoftApChannel)
-            + " ENC=WPA2");
-
-    // Report the real transmitting ESP32-S3 SoftAP hardware BSSID (marked as local self-AP, not OTA scan)
-    // RSSI -35 dBm represents local co-located transmitter reference level.
-    emitFiveLineObservation(
-            "[ESP32-LOCAL-SOFTAP]",
-            String(LAB_SSID),
-            softApBssid,
-            -35,
-            activeSoftApChannel,
-            "WPA2");
+void emitGatewayStatus() {
+    String line = "[ESP32-GW-STATUS]"
+        " AP_SSID=" + sanitizeToken(String(GW_AP_SSID)) +
+        " AP_IP=" + apIp.toString() +
+        " CLIENTS=" + String(WiFi.AP.stationCount()) +
+        " UPLINK=" + uplinkState +
+        " UP_SSID=" + sanitizeToken(targetUplinkSsid.length() ? targetUplinkSsid : "NONE") +
+        " UP_BSSID=" + (targetUplinkBssid.length() ? targetUplinkBssid : "NONE") +
+        " UP_IP=" + upstreamIpStr +
+        " NAPT=" + String(naptActive ? 1 : 0) +
+        " RULES=" + String(ruleCount) +
+        " SAFE=" + String(lastSafeCount) +
+        " BLOCKED=" + String(lastBlockedCount) +
+        " THREATS=" + String(lastThreatCount) +
+        " MAX_AI=" + String(lastMaxAiRisk) +
+        " STRICT=" + String(strictZeroTrust ? 1 : 0) +
+        " LCD1=" + sanitizeToken(currentLcdLine0) +
+        " LCD2=" + sanitizeToken(currentLcdLine1);
+    Serial.println(line);
 }
 
-int performAirspaceScan(bool selectTargetChannel) {
+void performAirspaceScan() {
     scanCounter++;
     Serial.println("SCAN " + String(scanCounter));
+    emitLocalSoftApObservation();
 
-    // Active 2.4 GHz scan (non-async, do not show hidden SSIDs with blank names)
     int n = WiFi.scanNetworks(false, false);
-    int detectedTargetChannel = -1;
-
     if (n < 0) {
         Serial.println("[ESP32-WARN] WiFi.scanNetworks returned error: " + String(n));
-        return -1;
+        return;
     }
 
     Serial.println("[ESP32-INFO] Over-the-air 2.4 GHz scan found " + String(n) + " AP(s).");
 
-    for (int i = 0; i < n; i++) {
+    String tmpSsids[MAX_SCAN_CACHE];
+    int tmpCh[MAX_SCAN_CACHE];
+    int count = 0;
+
+    for (int i = 0; i < n && count < MAX_SCAN_CACHE; i++) {
         String ssid = WiFi.SSID(i);
-        String bssid = WiFi.BSSIDstr(i);
-        bssid.toUpperCase();
+        String bssid = normalizeMac(WiFi.BSSIDstr(i));
         int rssi = WiFi.RSSI(i);
         int ch = WiFi.channel(i);
         String enc = authModeToString(WiFi.encryptionType(i));
+        if (ssid.length() == 0 || bssid.length() == 0) continue;
+        if (softApBssid.length() > 0 && bssid.equalsIgnoreCase(softApBssid)) continue;
 
-        if (ssid.length() == 0 || bssid.length() == 0) {
-            continue;
+        scanCache[count].ssid = ssid;
+        scanCache[count].bssid = bssid;
+        scanCache[count].rssi = rssi;
+        scanCache[count].channel = ch;
+        scanCache[count].encryption = enc;
+        tmpSsids[count] = ssid;
+        tmpCh[count] = ch;
+        count++;
+    }
+    scanCacheCount = count;
+    WiFi.scanDelete();
+
+    lastSafeCount = 0;
+    lastBlockedCount = 0;
+    lastThreatCount = 0;
+    lastMaxAiRisk = 0;
+    lastThreatSsid = "";
+    lastThreatReason = "";
+    String topThreatSig = "";
+
+    for (int i = 0; i < scanCacheCount; i++) {
+        evaluateApWithEdgeAi(scanCache[i], tmpSsids, tmpCh, scanCacheCount);
+        ScannedApInfo& ap = scanCache[i];
+
+        if (ap.classification == "SAFE_TRUSTED") {
+            lastSafeCount++;
+            if (staConnected && ap.bssid == targetUplinkBssid) {
+                targetUplinkRssi = ap.rssi;
+            }
+        } else {
+            lastBlockedCount++;
+            if (ap.classification == "BLOCKED_EVIL_TWIN" || ap.classification == "BLOCKED_AI_RISK") {
+                lastThreatCount++;
+                if (ap.aiRisk >= lastMaxAiRisk) {
+                    lastThreatSsid = ap.ssid;
+                    lastThreatReason = ap.reason;
+                    topThreatSig = ap.ssid + "|" + ap.bssid + "|" + ap.classification;
+                }
+            }
+        }
+        if (ap.aiRisk > lastMaxAiRisk) {
+            lastMaxAiRisk = ap.aiRisk;
         }
 
-        // Skip our own SoftAP if somehow echoed in scan results
-        if (softApBssid.length() > 0 && bssid.equalsIgnoreCase(softApBssid)) {
-            continue;
-        }
+        // Standard 5-line RogueEye serial observation block
+        Serial.println("[ESP32-OTA-SCAN]");
+        Serial.println("SSID: " + ap.ssid);
+        Serial.println("BSSID: " + ap.bssid);
+        Serial.println("RSSI: " + String(ap.rssi) + " dBm");
+        Serial.println("Channel: " + String(ap.channel));
+        Serial.println("Encryption: " + ap.encryption);
+        Serial.println("---");
 
-        if (selectTargetChannel && ssid.equals(LAB_SSID) && ch >= 1 && ch <= 13) {
-            detectedTargetChannel = ch;
-            Serial.println("[ESP32-INFO] Detected peer '" + String(LAB_SSID)
-                    + "' on Channel " + String(ch) + " (BSSID " + bssid + ", " + String(rssi) + " dBm)");
-        }
-
-        emitFiveLineObservation("[ESP32-OTA-SCAN]", ssid, bssid, rssi, ch, enc);
+        // Edge AI verdict telemetry line
+        Serial.println("[ESP32-AI-SCORE] SSID=" + sanitizeToken(ap.ssid)
+                + " BSSID=" + ap.bssid
+                + " RISK=" + String(ap.aiRisk)
+                + " CLASS=" + ap.classification
+                + " REASON=" + sanitizeToken(ap.reason));
     }
 
-    WiFi.scanDelete();
-    return detectedTargetChannel;
+    if (lastThreatCount > 0 && topThreatSig.length() > 0 && topThreatSig != lastAlertSignature) {
+        lastAlertSignature = topThreatSig;
+        triggerLcdBanner(1, "ROGUE BLOCKED!",
+                         lastThreatSsid.substring(0, 10) + " AI:" + String(lastMaxAiRisk), true);
+    }
+
+    evaluateAndControlUplink();
+    updateLcdDisplay(false);
+    emitGatewayStatus();
 }
 
+// ==================== SERIAL COMMAND PROCESSOR ====================
+void handleSerialCommand(String cmd) {
+    cmd.trim();
+    if (cmd.length() == 0) return;
+    Serial.println("[ESP32-CMD-RX] " + cmd);
+
+    if (cmd == "CMD:STATUS") {
+        emitGatewayStatus();
+    } else if (cmd == "CMD:SCAN_NOW") {
+        scanRequestedNow = true;
+    } else if (cmd == "CMD:CONNECT_NOW") {
+        connectRequestedNow = true;
+    } else if (cmd == "CMD:DISCONNECT_UPLINK") {
+        cutUplink("Dashboard command");
+    } else if (cmd == "CMD:RULE_CLEAR") {
+        ruleCount = 0;
+        saveRulesToNvs();
+        cutUplink("Rules cleared");
+        Serial.println("[ESP32-RULE-ACK] CLEARED");
+    } else if (cmd.startsWith("CMD:STRICT|")) {
+        int val = cmd.substring(11).toInt();
+        strictZeroTrust = (val != 0);
+        saveRulesToNvs();
+        Serial.println("[ESP32-RULE-ACK] STRICT=" + String(strictZeroTrust ? 1 : 0));
+        emitGatewayStatus();
+    } else if (cmd.startsWith("CMD:LCD_MSG|")) {
+        String rest = cmd.substring(12);
+        int sep = rest.indexOf('|');
+        String l0 = sep >= 0 ? rest.substring(0, sep) : rest;
+        String l1 = sep >= 0 ? rest.substring(sep + 1) : "";
+        triggerLcdBanner(3, l0, l1, false);
+        emitGatewayStatus();
+    } else if (cmd.startsWith("CMD:RULE_ADD|")) {
+        // Format: CMD:RULE_ADD|ssid|bssid|enc|mesh|maxRisk|pass
+        String parts[6];
+        String rest = cmd.substring(13);
+        int pIdx = 0;
+        int start = 0;
+        while (pIdx < 5) {
+            int sep = rest.indexOf('|', start);
+            if (sep < 0) break;
+            parts[pIdx++] = rest.substring(start, sep);
+            start = sep + 1;
+        }
+        parts[pIdx] = rest.substring(start);
+        bool ok = upsertRule(
+            parts[0],
+            parts[1],
+            parts[2].length() ? parts[2] : "SECURED",
+            parts[3].toInt() != 0,
+            parts[4].length() ? parts[4].toInt() : 45,
+            parts[5],
+            true
+        );
+        Serial.println("[ESP32-RULE-ACK] ADD=" + String(ok ? "OK" : "FAIL") + " SSID=" + parts[0]);
+        emitGatewayStatus();
+        scanRequestedNow = true;
+    } else if (cmd.startsWith("CMD:RULE_DEL|")) {
+        String rest = cmd.substring(13);
+        int sep = rest.indexOf('|');
+        String ssid = sep >= 0 ? rest.substring(0, sep) : rest;
+        String bssid = sep >= 0 ? rest.substring(sep + 1) : "";
+        bool ok = deleteRule(ssid, bssid);
+        if (staConnected && !isBssidCurrentlyAuthorized(WiFi.SSID(), WiFi.BSSIDstr())) {
+            cutUplink("Active uplink rule deleted");
+        }
+        Serial.println("[ESP32-RULE-ACK] DEL=" + String(ok ? "OK" : "MISS") + " SSID=" + ssid);
+        emitGatewayStatus();
+    }
+}
+
+void pollSerialCommands() {
+    while (Serial.available() > 0) {
+        char c = (char)Serial.read();
+        if (c == '\r') continue;
+        if (c == '\n') {
+            if (serialCmdBuf.length() > 0) {
+                handleSerialCommand(serialCmdBuf);
+                serialCmdBuf = "";
+            }
+        } else if (serialCmdBuf.length() < 320) {
+            serialCmdBuf += c;
+        }
+    }
+}
+
+// ==================== EMBEDDED GATEWAY WEB PORTAL (192.168.4.1) ====================
+void sendCorsHeaders() {
+    portalServer.sendHeader("Access-Control-Allow-Origin", "*");
+    portalServer.sendHeader("Access-Control-Allow-Methods", "GET,POST,DELETE,OPTIONS");
+    portalServer.sendHeader("Access-Control-Allow-Headers", "Content-Type");
+}
+
+String buildStatusJson() {
+    String j = "{";
+    j += "\"apSsid\":\"" + jsonEscape(GW_AP_SSID) + "\",";
+    j += "\"apBssid\":\"" + jsonEscape(softApBssid) + "\",";
+    j += "\"apIp\":\"" + apIp.toString() + "\",";
+    j += "\"clients\":" + String(WiFi.AP.stationCount()) + ",";
+    j += "\"uplinkState\":\"" + jsonEscape(uplinkState) + "\",";
+    j += "\"upstreamSsid\":\"" + jsonEscape(targetUplinkSsid) + "\",";
+    j += "\"upstreamBssid\":\"" + jsonEscape(targetUplinkBssid) + "\",";
+    j += "\"upstreamIp\":\"" + jsonEscape(upstreamIpStr) + "\",";
+    j += "\"naptActive\":" + String(naptActive ? "true" : "false") + ",";
+    j += "\"strictZeroTrust\":" + String(strictZeroTrust ? "true" : "false") + ",";
+    j += "\"ruleCount\":" + String(ruleCount) + ",";
+    j += "\"safeCount\":" + String(lastSafeCount) + ",";
+    j += "\"blockedCount\":" + String(lastBlockedCount) + ",";
+    j += "\"threatCount\":" + String(lastThreatCount) + ",";
+    j += "\"maxAiRisk\":" + String(lastMaxAiRisk) + ",";
+    j += "\"lcdLine1\":\"" + jsonEscape(currentLcdLine0) + "\",";
+    j += "\"lcdLine2\":\"" + jsonEscape(currentLcdLine1) + "\"";
+    j += "}";
+    return j;
+}
+
+String buildScanJson() {
+    String j = "[";
+    for (int i = 0; i < scanCacheCount; i++) {
+        if (i > 0) j += ",";
+        j += "{";
+        j += "\"ssid\":\"" + jsonEscape(scanCache[i].ssid) + "\",";
+        j += "\"bssid\":\"" + jsonEscape(scanCache[i].bssid) + "\",";
+        j += "\"rssi\":" + String(scanCache[i].rssi) + ",";
+        j += "\"channel\":" + String(scanCache[i].channel) + ",";
+        j += "\"encryption\":\"" + jsonEscape(scanCache[i].encryption) + "\",";
+        j += "\"aiRisk\":" + String(scanCache[i].aiRisk) + ",";
+        j += "\"classification\":\"" + jsonEscape(scanCache[i].classification) + "\",";
+        j += "\"reason\":\"" + jsonEscape(scanCache[i].reason) + "\"";
+        j += "}";
+    }
+    j += "]";
+    return j;
+}
+
+String buildRulesJson() {
+    String j = "[";
+    for (int i = 0; i < ruleCount; i++) {
+        if (i > 0) j += ",";
+        j += "{";
+        j += "\"ssid\":\"" + jsonEscape(rules[i].ssid) + "\",";
+        j += "\"bssid\":\"" + jsonEscape(rules[i].bssid) + "\",";
+        j += "\"expectedEnc\":\"" + jsonEscape(rules[i].expectedEnc) + "\",";
+        j += "\"allowMesh\":" + String(rules[i].allowMesh ? "true" : "false") + ",";
+        j += "\"maxAiRisk\":" + String(rules[i].maxAiRisk) + ",";
+        j += "\"hasPassphrase\":" + String(rules[i].passphrase.length() >= 8 ? "true" : "false") + ",";
+        j += "\"enabled\":" + String(rules[i].enabled ? "true" : "false");
+        j += "}";
+    }
+    j += "]";
+    return j;
+}
+
+const char GATEWAY_PORTAL_HTML[] PROGMEM = R"rawliteral(
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>RogueEye ESP32-S3 Gateway</title>
+<style>
+body{font-family:system-ui,-apple-system,sans-serif;background:#0b1120;color:#e2e8f0;margin:0;padding:16px}
+.wrap{max-width:960px;margin:0 auto}
+.card{background:#111827;border:1px solid #1f2937;border-radius:12px;padding:16px;margin-bottom:14px}
+h1{font-size:20px;margin:0 0 6px} h2{font-size:15px;margin:0 0 10px;color:#93c5fd}
+.lcd{background:#0b3b1e;border:3px solid #334155;border-radius:8px;padding:10px 14px;font-family:monospace;font-size:17px;letter-spacing:2px;color:#86efac;display:inline-block;min-width:250px}
+.row{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
+input,select,button{padding:8px 10px;border-radius:8px;border:1px solid #334155;background:#020617;color:#f8fafc;font-size:13px}
+button{background:#2563eb;border-color:#2563eb;cursor:pointer;font-weight:600}
+button.danger{background:#dc2626;border-color:#dc2626}
+table{width:100%;border-collapse:collapse;font-size:13px;margin-top:8px}
+th,td{padding:7px 8px;border-bottom:1px solid #1f2937;text-align:left}
+.ok{color:#34d399;font-weight:700} .bad{color:#f87171;font-weight:700}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="card">
+    <h1>RogueEye Zero-Trust ESP32-S3 Gateway</h1>
+    <div id="gwMeta" style="color:#94a3b8;font-size:13px">Loading live gateway state...</div>
+    <div class="row" style="align-items:center">
+      <div class="lcd"><div id="l0">LOADING...</div><div id="l1">192.168.4.1</div></div>
+      <button onclick="act('scan')">Scan Airspace</button>
+      <button onclick="act('connect')">Connect Safe AP</button>
+      <button class="danger" onclick="act('disconnect')">Cut Uplink</button>
+    </div>
+  </div>
+  <div class="card">
+    <h2>Airspace &amp; Edge AI Verdict</h2>
+    <table><thead><tr><th>SSID</th><th>BSSID</th><th>RSSI</th><th>Ch</th><th>AI Risk</th><th>Status</th><th>Action</th></tr></thead>
+    <tbody id="scanTbl"></tbody></table>
+  </div>
+  <div class="card">
+    <h2>Trusted Rule Book (Saved on ESP32 NVS)</h2>
+    <div class="row">
+      <input id="rSsid" placeholder="SSID">
+      <input id="rBssid" placeholder="BSSID (AA:BB:CC:DD:EE:FF)">
+      <select id="rEnc"><option>SECURED</option><option>OPEN</option><option>ANY</option></select>
+      <input id="rPass" type="password" placeholder="Wi-Fi Password (for uplink)">
+      <button onclick="addRule()">Save Rule</button>
+    </div>
+    <table><thead><tr><th>SSID</th><th>BSSID</th><th>Security</th><th>Max AI</th><th>Creds</th><th>Remove</th></tr></thead>
+    <tbody id="ruleTbl"></tbody></table>
+  </div>
+</div>
+<script>
+async function refresh(){
+  const [st,sc,rl]=await Promise.all([fetch('/api/status').then(r=>r.json()),fetch('/api/scan').then(r=>r.json()),fetch('/api/rules').then(r=>r.json())]);
+  document.getElementById('gwMeta').innerText=`AP: ${st.apSsid} (${st.apIp}) | Uplink: ${st.uplinkState} ${st.upstreamSsid||''} | NAPT: ${st.naptActive?'ON':'OFF'} | Clients: ${st.clients} | Max AI Risk: ${st.maxAiRisk}`;
+  document.getElementById('l0').innerText=st.lcdLine1||'';
+  document.getElementById('l1').innerText=st.lcdLine2||'';
+  document.getElementById('scanTbl').innerHTML=sc.map(a=>`<tr><td><b>${a.ssid}</b></td><td><code>${a.bssid}</code></td><td>${a.rssi} dBm</td><td>${a.channel}</td><td>${a.aiRisk}/100</td><td class="${a.classification==='SAFE_TRUSTED'?'ok':'bad'}">${a.classification}</td><td><button onclick="trustAp('${a.ssid}','${a.bssid}','${a.encryption}')">Trust</button></td></tr>`).join('');
+  document.getElementById('ruleTbl').innerHTML=rl.map(r=>`<tr><td><b>${r.ssid}</b></td><td><code>${r.bssid}</code></td><td>${r.expectedEnc}</td><td>${r.maxAiRisk}</td><td>${r.hasPassphrase?'Saved':'None'}</td><td><button class="danger" onclick="delRule('${r.ssid}','${r.bssid}')">Del</button></td></tr>`).join('');
+}
+function trustAp(s,b,e){document.getElementById('rSsid').value=s;document.getElementById('rBssid').value=b;document.getElementById('rEnc').value=e==='OPEN'?'OPEN':'SECURED';}
+async function act(a){await fetch('/api/action?cmd='+encodeURIComponent(a),{method:'POST'});setTimeout(refresh,600);}
+async function addRule(){
+  const p=new URLSearchParams({ssid:rSsid.value,bssid:rBssid.value,enc:rEnc.value,pass:rPass.value});
+  await fetch('/api/rules?'+p.toString(),{method:'POST'});refresh();
+}
+async function delRule(s,b){await fetch('/api/rules?ssid='+encodeURIComponent(s)+'&bssid='+encodeURIComponent(b),{method:'DELETE'});refresh();}
+refresh();setInterval(refresh,3500);
+</script>
+</body>
+</html>
+)rawliteral";
+
+void setupPortalWebServer() {
+    portalServer.on("/", HTTP_GET, []() {
+        portalServer.send_P(200, "text/html", GATEWAY_PORTAL_HTML);
+    });
+    portalServer.on("/api/status", HTTP_GET, []() {
+        sendCorsHeaders();
+        portalServer.send(200, "application/json", buildStatusJson());
+    });
+    portalServer.on("/api/scan", HTTP_GET, []() {
+        sendCorsHeaders();
+        portalServer.send(200, "application/json", buildScanJson());
+    });
+    portalServer.on("/api/rules", HTTP_GET, []() {
+        sendCorsHeaders();
+        portalServer.send(200, "application/json", buildRulesJson());
+    });
+    portalServer.on("/api/rules", HTTP_POST, []() {
+        sendCorsHeaders();
+        String ssid = portalServer.arg("ssid");
+        String bssid = portalServer.arg("bssid");
+        String enc = portalServer.hasArg("enc") ? portalServer.arg("enc") : "SECURED";
+        bool mesh = portalServer.hasArg("mesh") && portalServer.arg("mesh") == "true";
+        int maxRisk = portalServer.hasArg("maxAiRisk") ? portalServer.arg("maxAiRisk").toInt() : 45;
+        String pass = portalServer.arg("pass");
+        bool ok = upsertRule(ssid, bssid, enc, mesh, maxRisk, pass, true);
+        scanRequestedNow = true;
+        portalServer.send(ok ? 200 : 400, "application/json", ok ? "{\"status\":\"OK\"}" : "{\"error\":\"Invalid rule\"}");
+    });
+    portalServer.on("/api/rules", HTTP_DELETE, []() {
+        sendCorsHeaders();
+        bool ok = deleteRule(portalServer.arg("ssid"), portalServer.arg("bssid"));
+        if (staConnected && !isBssidCurrentlyAuthorized(WiFi.SSID(), WiFi.BSSIDstr())) {
+            cutUplink("Rule deleted from web portal");
+        }
+        portalServer.send(200, "application/json", ok ? "{\"status\":\"DELETED\"}" : "{\"status\":\"NOT_FOUND\"}");
+    });
+    portalServer.on("/api/action", HTTP_POST, []() {
+        sendCorsHeaders();
+        String cmd = portalServer.arg("cmd");
+        if (cmd == "scan") {
+            scanRequestedNow = true;
+        } else if (cmd == "connect") {
+            connectRequestedNow = true;
+        } else if (cmd == "disconnect") {
+            cutUplink("Web portal action");
+        } else if (cmd == "strict") {
+            strictZeroTrust = !strictZeroTrust;
+            saveRulesToNvs();
+        }
+        portalServer.send(200, "application/json", "{\"status\":\"OK\"}");
+    });
+    portalServer.onNotFound([]() {
+        if (portalServer.method() == HTTP_OPTIONS) {
+            sendCorsHeaders();
+            portalServer.send(204);
+        } else {
+            portalServer.send(404, "text/plain", "Not found");
+        }
+    });
+    portalServer.begin();
+    Serial.println("[GW-HTTP] Embedded Gateway Portal listening on http://" + apIp.toString());
+}
+
+// ==================== SETUP & LOOP ====================
 void setup() {
     Serial.begin(115200);
-    delay(1200);
+    delay(900);
 
     Serial.println("====================================================");
-    Serial.println("  ROGUEEYE ESP32-S3 TRUSTED AP + 2.4 GHz SCANNER");
-    Serial.println("  Lab SSID : " + String(LAB_SSID));
+    Serial.println("  ROGUEEYE ESP32-S3 ZERO-TRUST WI-FI GATEWAY + AI");
+    Serial.println("  SoftAP : " + String(GW_AP_SSID) + " (192.168.4.1)");
     Serial.println("====================================================");
 
-    // PHASE 1: Clean Scan-Before-SoftAP (WIFI_STA only)
-    // Discovers the Android hotspot's real channel & BSSID before activating SoftAP.
+    initLcd();
+    writeLcdLines(0, "RogueEye GW", "Loading Rules...", true);
+
+    loadRulesFromNvs();
+    Serial.println("[RULES] Loaded " + String(ruleCount) + " trusted rule(s) from NVS.");
+
     WiFi.persistent(false);
-    WiFi.disconnect(true, true);
-    WiFi.mode(WIFI_STA);
-    delay(250);
-
-    Serial.println("[ESP32-BOOT] Phase 1: Running initial 2.4 GHz scan before SoftAP...");
-    int peerChannel = performAirspaceScan(true);
-    if (peerChannel >= 1 && peerChannel <= 13) {
-        activeSoftApChannel = peerChannel;
-        Serial.println("[ESP32-BOOT] Matching SoftAP channel to detected peer: Ch " + String(activeSoftApChannel));
-    } else {
-        activeSoftApChannel = DEFAULT_CH;
-        Serial.println("[ESP32-BOOT] Peer '" + String(LAB_SSID)
-                + "' not detected yet; using default Channel " + String(activeSoftApChannel));
-    }
-
-    // PHASE 2: Activate Legitimate Trusted SoftAP in WIFI_AP_STA mode
     WiFi.mode(WIFI_AP_STA);
-    delay(200);
+    Network.onEvent(onNetworkEvent);
 
-    // Lower ESP32 TX power so the Android hotspot placed near the Windows laptop
-    // naturally has a stronger RSSI during the routerless Evil Twin test.
-    WiFi.setTxPower(WIFI_POWER_8_5dBm);
-
-    bool apStarted = WiFi.softAP(LAB_SSID, LAB_WPA2_PASS, activeSoftApChannel, 0 /* visible */, 4 /* max conn */);
+    WiFi.AP.begin();
+    WiFi.AP.config(apIp, apIp, apMask, apLeaseStart, apDns);
+    bool apStarted = WiFi.AP.create(GW_AP_SSID, GW_AP_PASS, activeApChannel, 0, 4);
     delay(250);
 
-    softApBssid = WiFi.softAPmacAddress();
-    softApBssid.toUpperCase();
-
+    softApBssid = normalizeMac(WiFi.softAPmacAddress());
     if (apStarted) {
-        Serial.println("[ESP32-BOOT] Trusted SoftAP ACTIVE!");
-        Serial.println("[ESP32-BOOT] SoftAP SSID    : " + String(LAB_SSID));
+        Serial.println("[ESP32-BOOT] Zero-Trust SoftAP ACTIVE!");
+        Serial.println("[ESP32-BOOT] SoftAP SSID    : " + String(GW_AP_SSID));
         Serial.println("[ESP32-BOOT] SoftAP BSSID   : " + softApBssid);
-        Serial.println("[ESP32-BOOT] SoftAP Channel : " + String(activeSoftApChannel));
-        Serial.println("[ESP32-BOOT] SoftAP IP      : " + WiFi.softAPIP().toString());
-        emitLocalSoftApMetadataAndObservation();
+        Serial.println("[ESP32-BOOT] SoftAP IP      : " + apIp.toString());
     } else {
-        Serial.println("[ESP32-ERROR] Failed to start SoftAP!");
+        Serial.println("[ESP32-ERROR] Failed to start Zero-Trust SoftAP!");
     }
 
+    setupPortalWebServer();
+    performAirspaceScan();
     lastScanMs = millis();
+    updateLcdDisplay(true);
 }
 
 void loop() {
-    unsigned long now = millis();
-    if (now - lastScanMs >= SCAN_INTERVAL_MS) {
-        lastScanMs = now;
+    portalServer.handleClient();
+    pollSerialCommands();
 
-        // Emit local SoftAP real hardware identity, then perform genuine OTA 2.4 GHz scan
-        emitLocalSoftApMetadataAndObservation();
-        performAirspaceScan(false);
+    unsigned long now = millis();
+    unsigned long interval = (staConnected || staConnecting) ? SCAN_INTERVAL_UPLINK_MS : SCAN_INTERVAL_IDLE_MS;
+
+    if (scanRequestedNow || (now - lastScanMs >= interval)) {
+        scanRequestedNow = false;
+        lastScanMs = now;
+        performAirspaceScan();
     }
-    delay(50);
+
+    if (connectRequestedNow) {
+        connectRequestedNow = false;
+        evaluateAndControlUplink();
+    }
+
+    updateLcdDisplay(false);
+    delay(20);
 }

@@ -1,5 +1,6 @@
 package com.rogueeye;
 
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
@@ -8,9 +9,11 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -318,6 +321,89 @@ public class DetectionEngine {
         saveProfiles();
     }
 
+    public synchronized TrustedProfile upsertGatewayRule(
+            String ssid,
+            String bssid,
+            String expectedEncryption,
+            boolean allowMeshSiblings,
+            String passphrase,
+            boolean autoConnect,
+            int maxAiRisk,
+            boolean enabled) {
+
+        if (ssid == null || ssid.isBlank()) {
+            throw new IllegalArgumentException("SSID is required");
+        }
+        String cleanSsid = ssid.trim();
+        String cleanBssid = (bssid == null || bssid.isBlank()) ? "ANY" : normalizeBssid(bssid);
+        String cleanEnc = (expectedEncryption == null || expectedEncryption.isBlank())
+                ? "SECURED"
+                : expectedEncryption.trim().toUpperCase(Locale.ROOT);
+        int clampedRisk = (maxAiRisk <= 0 || maxAiRisk > 100) ? 45 : maxAiRisk;
+
+        Set<String> ouis = new LinkedHashSet<>();
+        if (allowMeshSiblings && !"ANY".equalsIgnoreCase(cleanBssid) && !isLocallyAdministeredMac(cleanBssid)) {
+            String oui = extractOuiPrefix(cleanBssid);
+            if (!oui.isEmpty()) {
+                ouis.add(oui);
+            }
+        }
+
+        TrustedProfile existingMatch = null;
+        for (TrustedProfile p : trustedProfiles) {
+            if (p.getSsid().equals(cleanSsid) && (p.getBssid().equalsIgnoreCase(cleanBssid) || !allowMeshSiblings)) {
+                existingMatch = p;
+                break;
+            }
+        }
+
+        if (existingMatch != null) {
+            existingMatch.setBssid(cleanBssid);
+            existingMatch.setExpectedEncryption(cleanEnc);
+            existingMatch.setAllowMeshSiblings(allowMeshSiblings && !ouis.isEmpty());
+            if (!ouis.isEmpty()) {
+                existingMatch.getTrustedOuis().addAll(ouis);
+            }
+            if (passphrase != null && !passphrase.isEmpty()) {
+                existingMatch.setPassphrase(passphrase);
+            }
+            existingMatch.setAutoConnect(autoConnect);
+            existingMatch.setMaxAiRisk(clampedRisk);
+            existingMatch.setEnabled(enabled);
+            saveProfiles();
+            return existingMatch;
+        }
+
+        TrustedProfile created = new TrustedProfile(
+                cleanSsid, cleanBssid, cleanEnc, allowMeshSiblings && !ouis.isEmpty(), ouis);
+        created.setPassphrase(passphrase == null ? "" : passphrase);
+        created.setAutoConnect(autoConnect);
+        created.setMaxAiRisk(clampedRisk);
+        created.setEnabled(enabled);
+        trustedProfiles.add(created);
+        saveProfiles();
+        return created;
+    }
+
+    public List<Map<String, Object>> getPublicProfilesAsMaps() {
+        List<Map<String, Object>> list = new ArrayList<>();
+        for (TrustedProfile p : trustedProfiles) {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("ssid", p.getSsid());
+            m.put("bssid", p.getBssid());
+            m.put("expectedEncryption", p.getExpectedEncryption());
+            m.put("allowMeshSiblings", p.isAllowMeshSiblings());
+            m.put("trustedOuis", p.getTrustedOuis());
+            m.put("autoConnect", p.isAutoConnect());
+            m.put("maxAiRisk", p.getMaxAiRisk());
+            m.put("enabled", p.isEnabled());
+            m.put("hasPassphrase", p.getPassphrase() != null && p.getPassphrase().length() >= 8);
+            m.put("scope", p.describePolicyMode());
+            list.add(m);
+        }
+        return list;
+    }
+
     public synchronized boolean removeTrustedProfile(String ssid, String bssid) {
         String cleanBssid = normalizeBssid(bssid);
         boolean removed = trustedProfiles.removeIf(p ->
@@ -334,7 +420,7 @@ public class DetectionEngine {
             return list;
         }
         for (TrustedProfile p : trustedProfiles) {
-            if (p.getSsid().equals(ssid)) {
+            if (p.isEnabled() && p.getSsid().equals(ssid)) {
                 list.add(p);
             }
         }
@@ -403,12 +489,17 @@ public class DetectionEngine {
         }
     }
 
+    @JsonIgnoreProperties(ignoreUnknown = true)
     public static class TrustedProfile {
         private String ssid;
         private String bssid;
         private String expectedEncryption;
         private boolean allowMeshSiblings;
         private Set<String> trustedOuis = new LinkedHashSet<>();
+        private String passphrase = "";
+        private boolean autoConnect = true;
+        private int maxAiRisk = 45;
+        private boolean enabled = true;
 
         public TrustedProfile() {
         }
@@ -444,6 +535,18 @@ public class DetectionEngine {
         public void setTrustedOuis(Set<String> trustedOuis) {
             this.trustedOuis = trustedOuis == null ? new LinkedHashSet<>() : new LinkedHashSet<>(trustedOuis);
         }
+
+        public String getPassphrase() { return passphrase == null ? "" : passphrase; }
+        public void setPassphrase(String passphrase) { this.passphrase = passphrase == null ? "" : passphrase; }
+
+        public boolean isAutoConnect() { return autoConnect; }
+        public void setAutoConnect(boolean autoConnect) { this.autoConnect = autoConnect; }
+
+        public int getMaxAiRisk() { return maxAiRisk <= 0 ? 45 : maxAiRisk; }
+        public void setMaxAiRisk(int maxAiRisk) { this.maxAiRisk = (maxAiRisk <= 0 || maxAiRisk > 100) ? 45 : maxAiRisk; }
+
+        public boolean isEnabled() { return enabled; }
+        public void setEnabled(boolean enabled) { this.enabled = enabled; }
 
         public String describePolicyMode() {
             if (allowMeshSiblings && !trustedOuis.isEmpty()) {
