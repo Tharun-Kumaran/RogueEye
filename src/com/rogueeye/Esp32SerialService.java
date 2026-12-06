@@ -51,6 +51,7 @@ public class Esp32SerialService {
     private final Deque<String> recentLogs = new ArrayDeque<>(128);
     private final Map<String, Object> gatewayStatus = new ConcurrentHashMap<>();
     private final Map<String, Map<String, Object>> latestAiScores = new ConcurrentHashMap<>();
+    private final List<Map<String, Object>> connectedClients = new CopyOnWriteArrayList<>();
 
     public Esp32SerialService(ObservationCoordinator coordinator) {
         this.coordinator = coordinator;
@@ -199,7 +200,6 @@ public class Esp32SerialService {
         if (!isConnected() || rules == null) {
             return 0;
         }
-        sendCommand("CMD:RULE_CLEAR");
         int sent = 0;
         for (DetectionEngine.TrustedProfile rule : rules) {
             if (!rule.isEnabled()) {
@@ -319,12 +319,20 @@ public class Esp32SerialService {
                     parseGatewayStatusLine(line);
                     continue;
                 }
+                if (line.startsWith("[ESP32-GW-CLIENTS]")) {
+                    parseClientsLine(line);
+                    continue;
+                }
                 if (line.startsWith("[ESP32-AI-SCORE]")) {
                     parseAiScoreLine(line);
                     continue;
                 }
                 if (line.equals("[ESP32-LOCAL-SOFTAP]")) {
                     pendingSource = "ESP32_AP";
+                    continue;
+                }
+                if (line.equals("[ESP32-DEMO-THREAT]")) {
+                    pendingSource = "DEMO_THREAT";
                     continue;
                 }
                 if (line.equals("[ESP32-OTA-SCAN]")) {
@@ -419,7 +427,7 @@ public class Esp32SerialService {
         Map<String, String> kv = parseKeyValues(body, new String[]{
                 "AP_SSID", "AP_IP", "CLIENTS", "UPLINK", "UP_SSID", "UP_BSSID",
                 "UP_IP", "NAPT", "RULES", "SAFE", "BLOCKED", "THREATS",
-                "MAX_AI", "STRICT", "LCD1", "LCD2"
+                "MAX_AI", "STRICT", "DEMO", "LCD1", "LCD2"
         });
         if (kv.containsKey("AP_SSID")) gatewayStatus.put("apSsid", kv.get("AP_SSID"));
         if (kv.containsKey("AP_IP")) gatewayStatus.put("apIp", kv.get("AP_IP"));
@@ -441,8 +449,29 @@ public class Esp32SerialService {
         if (kv.containsKey("THREATS")) gatewayStatus.put("threatsCount", parseIntSafe(kv.get("THREATS"), 0));
         if (kv.containsKey("MAX_AI")) gatewayStatus.put("maxAiRisk", parseIntSafe(kv.get("MAX_AI"), 0));
         if (kv.containsKey("STRICT")) gatewayStatus.put("strictMode", "1".equals(kv.get("STRICT")));
+        if (kv.containsKey("DEMO")) gatewayStatus.put("demoThreatActive", "1".equals(kv.get("DEMO")));
         if (kv.containsKey("LCD1")) gatewayStatus.put("lcdLine1", kv.get("LCD1"));
         if (kv.containsKey("LCD2")) gatewayStatus.put("lcdLine2", kv.get("LCD2"));
+        notifyStatus();
+    }
+
+    private void parseClientsLine(String line) {
+        String body = line.substring("[ESP32-GW-CLIENTS]".length()).trim();
+        List<Map<String, Object>> list = new ArrayList<>();
+        if (!body.isEmpty()) {
+            for (String item : body.split(";")) {
+                String[] parts = item.split("@");
+                if (parts.length >= 3) {
+                    Map<String, Object> row = new LinkedHashMap<>();
+                    row.put("mac", parts[0].trim());
+                    row.put("ip", parts[1].trim());
+                    row.put("rssi", parseIntSafe(parts[2], -50));
+                    list.add(row);
+                }
+            }
+        }
+        connectedClients.clear();
+        connectedClients.addAll(list);
         notifyStatus();
     }
 
@@ -502,8 +531,13 @@ public class Esp32SerialService {
         snapshot.put("portName", connectedPortName);
         snapshot.put("lastScanNumber", lastScanNumber);
         snapshot.put("statusMessage", statusMessage);
+        snapshot.put("connectedClients", new ArrayList<>(connectedClients));
         snapshot.put("lastActivityTime", lastActivityTime == null ? null : lastActivityTime.toString());
         return snapshot;
+    }
+
+    public List<Map<String, Object>> getConnectedClients() {
+        return new ArrayList<>(connectedClients);
     }
 
     public Map<String, Map<String, Object>> getLatestAiScores() {

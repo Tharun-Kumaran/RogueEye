@@ -291,7 +291,7 @@ public class AiThreatEngine {
         }
 
         assessments.sort(Comparator.comparingInt(AiAssessment::riskScore).reversed()
-                .thenComparingInt(AiAssessment::rssi).reversed());
+                .thenComparing(Comparator.comparingInt(AiAssessment::rssi).reversed()));
 
         int postureScore = Math.max(5, 100 - (criticalCount * 28) - (suspiciousCount * 14) - (lookalikeCount * 10));
         if (Boolean.TRUE.equals(gatewayStatus.get("naptActive"))) {

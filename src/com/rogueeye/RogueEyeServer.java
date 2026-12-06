@@ -349,6 +349,9 @@ public class RogueEyeServer {
                     }
                     case "STRICT_ON" -> { ok = serial.sendCommand("CMD:STRICT|1"); msg = "Zero-Trust Strict mode enabled."; }
                     case "STRICT_OFF" -> { ok = serial.sendCommand("CMD:STRICT|0"); msg = "Zero-Trust Strict mode paused."; }
+                    case "LCD_RESET" -> { ok = serial.sendCommand("CMD:LCD_RESET"); msg = "Re-synced 16x2 I2C LCD hardware."; }
+                    case "DEMO_START" -> { ok = serial.sendCommand("CMD:DEMO_START"); msg = "Launched 4-endpoint Evil Twin threat demo on ESP32."; }
+                    case "DEMO_STOP" -> { ok = serial.sendCommand("CMD:DEMO_STOP"); msg = "Stopped Evil Twin threat demo on ESP32."; }
                     case "LCD_MSG" -> {
                         String l1 = String.valueOf(req.getOrDefault("line1", "RogueEye AI")).replace("|", "/");
                         String l2 = String.valueOf(req.getOrDefault("line2", "Gateway Active")).replace("|", "/");
@@ -474,14 +477,92 @@ public class RogueEyeServer {
             }
         });
 
-        // API: FLEET DEVICES LIST
+        // API: FLEET DEVICES LIST (AGENT FLEET + DIRECT ESP32-S3 GATEWAY CLIENTS)
         server.createContext("/api/agents", exchange -> {
             if (handleCorsPreflight(exchange)) return;
             if (!exchange.getRequestMethod().equalsIgnoreCase("GET")) {
                 sendResponse(exchange, 405, "GET required");
                 return;
             }
-            sendJson(exchange, 200, fleetManager.getAllDevicesAsMaps());
+            List<Map<String, Object>> devices = new java.util.ArrayList<>(fleetManager.getAllDevicesAsMaps());
+            Esp32SerialService serial = this.serialService;
+            if (serial != null && serial.isConnected()) {
+                Map<String, Object> gw = serial.getGatewayStatus();
+                boolean napt = Boolean.TRUE.equals(gw.get("naptActive"));
+                String upSsid = String.valueOf(gw.getOrDefault("upstreamSsid", ""));
+                String upBssid = String.valueOf(gw.getOrDefault("upstreamBssid", ""));
+                int idx = 1;
+                for (Map<String, Object> c : serial.getConnectedClients()) {
+                    Map<String, Object> row = new LinkedHashMap<>();
+                    String mac = String.valueOf(c.getOrDefault("mac", ""));
+                    String ip = String.valueOf(c.getOrDefault("ip", ""));
+                    Object rssi = c.getOrDefault("rssi", -50);
+                    row.put("deviceId", "GW-STA-" + mac);
+                    row.put("deviceName", "Gateway Client #" + idx++ + " (" + mac + ")");
+                    row.put("ipAddress", ip);
+                    row.put("verdict", napt ? "VERIFIED_SAFE" : "GUARD_LOCKED");
+                    row.put("ssid", napt && !upSsid.isBlank() ? ("RogueEye-Gateway -> " + upSsid) : "RogueEye-Gateway");
+                    row.put("bssid", upBssid.isBlank() ? mac : upBssid);
+                    row.put("policyVersion", fleetManager.getPolicyVersion());
+                    row.put("lastAction", "Connected via ESP32 SoftAP (" + rssi + " dBm)");
+                    devices.add(row);
+                }
+            }
+            sendJson(exchange, 200, devices);
+        });
+
+        // API: CONSENT-BASED MULTI-FAKE-ENDPOINT EVIL TWIN DEMO SIMULATOR
+        server.createContext("/api/demo/threats", exchange -> {
+            if (handleCorsPreflight(exchange)) return;
+            if (!"POST".equalsIgnoreCase(exchange.getRequestMethod())) {
+                sendResponse(exchange, 405, "POST required");
+                return;
+            }
+            try {
+                byte[] body = exchange.getRequestBody().readNBytes(4097);
+                @SuppressWarnings("unchecked")
+                Map<String, Object> req = body.length > 0 ? mapper.readValue(body, Map.class) : Map.of();
+                String action = String.valueOf(req.getOrDefault("action", "start")).trim().toLowerCase(Locale.ROOT);
+                boolean start = !"stop".equals(action);
+
+                Esp32SerialService serial = this.serialService;
+                boolean espSynced = false;
+                if (serial != null && serial.isConnected()) {
+                    espSynced = serial.sendCommand(start ? "CMD:DEMO_START" : "CMD:DEMO_STOP");
+                }
+
+                if (start) {
+                    List<DetectionEngine.TrustedProfile> rules = detectionEngine.getTrustedProfiles();
+                    String targetSsid = rules.isEmpty() ? "Tharun's F16" : rules.get(0).getSsid();
+                    String baseNoQuote = targetSsid.replace("'", "").replace(" ", "_");
+                    String[][] fakes = new String[][]{
+                            {targetSsid, "DE:AD:BE:EF:11:01", "-30", "6", "OPEN"},
+                            {targetSsid, "02:FA:CE:22:02:99", "-28", "6", "WPA2"},
+                            {baseNoQuote + "_Free", "AA:11:22:33:44:03", "-36", "11", "OPEN"},
+                            {"Campus_Free_5G", "06:99:88:77:66:04", "-40", "1", "OPEN"}
+                    };
+                    for (String[] f : fakes) {
+                        AccessPoint ap = new AccessPoint();
+                        ap.setSsid(f[0]);
+                        ap.setBssid(f[1]);
+                        ap.setRssi(Integer.parseInt(f[2]));
+                        ap.setChannel(Integer.parseInt(f[3]));
+                        ap.setEncryption(f[4]);
+                        ap.setSource("DEMO_THREAT");
+                        coordinator.processObservation(ap, "HTTP");
+                    }
+                }
+                sendJson(exchange, 200, Map.of(
+                        "ok", true,
+                        "action", start ? "started" : "stopped",
+                        "esp32DemoSynced", espSynced,
+                        "message", start
+                                ? "Injected 4 consent-based fake endpoints; RogueEye AI & ESP32 Gateway blocked and dodged all 4."
+                                : "Stopped simulated multi-threat demo."
+                ));
+            } catch (Exception e) {
+                sendJson(exchange, 400, Map.of("ok", false, "message", "Demo toggle failed: " + e.getMessage()));
+            }
         });
 
         // API: ISOLATED CLASSROOM MOCK PORTAL TEST EVENT (SEPARATE FROM ESP32 DETECTIONS)

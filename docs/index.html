@@ -277,6 +277,11 @@
               <button class="btn btn-danger" onclick="sendGwCmd('DISCONNECT_UPLINK')">Cut Uplink</button>
               <button class="btn" onclick="sendGwCmd('SYNC_RULES')">Sync Rule Book</button>
             </div>
+            <div class="actions" style="margin-top:8px;padding-top:8px;border-top:1px solid var(--border);align-items:center">
+              <span class="eyebrow" style="margin-right:4px">CONSENT DEMO:</span>
+              <button class="btn btn-ai btn-sm" onclick="toggleThreatDemo('start')">Launch 4-Threat Demo</button>
+              <button class="btn btn-sm" onclick="toggleThreatDemo('stop')">Stop Demo</button>
+            </div>
           </div>
 
           <!-- 16x2 Character LCD Hardware Mirror -->
@@ -289,9 +294,10 @@
               </div>
             </div>
             <div class="form-row" style="margin-top:8px">
-              <input id="lcdIn1" type="text" maxlength="16" placeholder="LCD Row 1" style="width:120px;padding:5px 8px;font-size:12px">
-              <input id="lcdIn2" type="text" maxlength="16" placeholder="LCD Row 2" style="width:120px;padding:5px 8px;font-size:12px">
+              <input id="lcdIn1" type="text" maxlength="16" placeholder="LCD Row 1" style="width:110px;padding:5px 8px;font-size:12px">
+              <input id="lcdIn2" type="text" maxlength="16" placeholder="LCD Row 2" style="width:110px;padding:5px 8px;font-size:12px">
               <button class="btn btn-sm" onclick="pushLcdMessage()">Send LCD</button>
+              <button class="btn btn-sm" onclick="sendGwCmd('LCD_RESET')" title="Re-sync HD44780 4-bit I2C bus">Reset LCD</button>
             </div>
           </div>
         </div>
@@ -759,7 +765,8 @@
       </div>`;
     }).join("");
 
-    // Fleet
+    // Fleet (including live RogueEye-Gateway clients)
+    document.getElementById("fleetSummary").textContent = "Up to 8 devices supported on RogueEye-Gateway (192.168.4.1) · " + fleet.length + " active device(s)";
     document.getElementById("fleetBody").innerHTML = fleet.map(d => {
       const v = d.verdict || "UNKNOWN";
       const vTag = v === "VERIFIED_SAFE" ? '<span class="tag tag-ok">SAFE</span>' : '<span class="tag tag-danger">' + esc(v) + '</span>';
@@ -866,8 +873,37 @@
         demo.gateway.lcdLine2 = "Tharun's F1 -41d";
       } else if (command === "SCAN_NOW") {
         demo.totalObs += 4;
+      } else if (command === "LCD_RESET") {
+        demo.gateway.lcdLine1 = "SAFE UPLINK";
+        demo.gateway.lcdLine2 = "Tharun's F1 -41d";
       }
       toast("Executed " + command + " (Demo Mode)");
+      pollBackend();
+    }
+  };
+
+  window.toggleThreatDemo = async (action) => {
+    if (liveMode) {
+      const r = await fetch(apiBase + "/api/demo/threats", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action })
+      });
+      const d = await r.json();
+      toast(d.message || ("Demo " + action));
+      setTimeout(pollBackend, 900);
+    } else {
+      if (action === "start") {
+        demo.gateway.lcdLine1 = "4 THREATS BLK!";
+        demo.gateway.lcdLine2 = "DODGED! NAPT:ON";
+        demo.evilCount += 4;
+        demo.preventedCount += 4;
+        toast("Launched 4 simulated Evil Twin/rogue endpoints — all dodged (Demo Mode)");
+      } else {
+        demo.gateway.lcdLine1 = "SAFE UPLINK";
+        demo.gateway.lcdLine2 = "Tharun's F1 -41d";
+        toast("Stopped threat demo (Demo Mode)");
+      }
       pollBackend();
     }
   };

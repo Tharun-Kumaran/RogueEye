@@ -28,6 +28,7 @@
 #include <Preferences.h>
 #include <LiquidCrystal_I2C.h>
 #include "esp_wifi.h"
+#include "esp_netif.h"
 
 // ==================== HARDWARE & GATEWAY SETTINGS ====================
 static const char* GW_AP_SSID        = "RogueEye-Gateway";
@@ -36,11 +37,13 @@ static const int   GW_DEFAULT_CH     = 6;
 static const int   LCD_SDA_PIN       = 8;
 static const int   LCD_SCL_PIN       = 9;
 static const int   MAX_RULES         = 12;
+static const int   MAX_CLIENTS       = 8;
 static const int   MAX_SCAN_CACHE    = 32;
 static const unsigned long SCAN_INTERVAL_IDLE_MS   = 8000;
 static const unsigned long SCAN_INTERVAL_UPLINK_MS = 45000;
 static const unsigned long LCD_ROTATE_MS           = 3500;
 static const unsigned long LCD_ALERT_MS            = 6000;
+static const unsigned long LCD_REINIT_MS           = 45000;
 // =====================================================================
 
 static IPAddress apIp(192, 168, 4, 1);
@@ -68,6 +71,14 @@ struct ScannedApInfo {
     String classification; // SAFE_TRUSTED, BLOCKED_EVIL_TWIN, BLOCKED_AI_RISK, BLOCKED_UNLISTED
     String reason;
     int matchedRuleIdx;
+    bool isDemo;
+};
+
+struct ConnectedClient {
+    String mac;
+    String ip;
+    int rssi;
+    unsigned long joinedMs;
 };
 
 // Custom 5x8 LCD characters (slots 0..3)
@@ -125,7 +136,14 @@ static String lastThreatSsid = "";
 static String lastThreatReason = "";
 static String lastAlertSignature = "";
 
-// LCD state
+// LCD state (single-threaded I2C ownership on loop() task)
+static portMUX_TYPE lcdMux = portMUX_INITIALIZER_UNLOCKED;
+static volatile bool pendingBannerFlag = false;
+static uint8_t pendingBannerIcon = 0;
+static String pendingBannerL0 = "";
+static String pendingBannerL1 = "";
+static bool pendingBannerBlink = false;
+static unsigned long lastLcdReinitMs = 0;
 static int lcdPage = 0;
 static unsigned long lastLcdRotateMs = 0;
 static unsigned long lcdAlertUntilMs = 0;
@@ -139,10 +157,17 @@ static String currentLcdLine0 = "RogueEye Booting";
 static String currentLcdLine1 = "Init Gateway...";
 static String serialCmdBuf = "";
 
+// Multi-device client monitor + Consent-based demo mode
+static ConnectedClient connectedClients[MAX_CLIENTS];
+static int connectedClientCount = 0;
+static unsigned long lastClientRefreshMs = 0;
+static bool demoThreatActive = false;
+
 // Forward declarations
 void updateLcdDisplay(bool force);
 void emitGatewayStatus();
 void evaluateAndControlUplink();
+void refreshConnectedClients();
 
 // ==================== UTILITY HELPERS ====================
 String normalizeMac(String mac) {
@@ -234,10 +259,18 @@ int levenshteinDistance(const String& s1, const String& s2) {
     return prev[m];
 }
 
+String sanitizeLcdAscii(const String& s) {
+    String out;
+    out.reserve(s.length());
+    for (size_t i = 0; i < s.length(); i++) {
+        uint8_t c = (uint8_t)s[i];
+        out += (c >= 0x20 && c <= 0x7E) ? (char)c : ' ';
+    }
+    return out;
+}
+
 String pad16(const String& s, int width = 16) {
-    String out = s;
-    out.replace('\r', ' ');
-    out.replace('\n', ' ');
+    String out = sanitizeLcdAscii(s);
     if ((int)out.length() > width) {
         out = out.substring(0, width);
     }
@@ -271,7 +304,9 @@ String jsonEscape(const String& s) {
 // ==================== 16x2 I2C LCD HUD ====================
 void initLcd() {
     Wire.begin(LCD_SDA_PIN, LCD_SCL_PIN);
-    Serial.println("[LCD] Scanning I2C bus (SDA=GPIO" + String(LCD_SDA_PIN) + ", SCL=GPIO" + String(LCD_SCL_PIN) + ")...");
+    Wire.setClock(50000);
+    Wire.setTimeOut(50);
+    Serial.println("[LCD] Scanning I2C bus (SDA=GPIO" + String(LCD_SDA_PIN) + ", SCL=GPIO" + String(LCD_SCL_PIN) + " @ 50kHz)...");
     uint8_t candidates[2] = {0x27, 0x3F};
     for (uint8_t addr : candidates) {
         Wire.beginTransmission(addr);
@@ -298,23 +333,53 @@ void initLcd() {
     Serial.println("[LCD] Initializing 16x2 LCD at 0x" + String(lcdAddr, HEX) + "...");
     lcd = new LiquidCrystal_I2C(lcdAddr, 16, 2);
     lcd->init();
-    Wire.begin(LCD_SDA_PIN, LCD_SCL_PIN); // Re-assert ESP32-S3 pins after LiquidCrystal_I2C::init()
+    Wire.begin(LCD_SDA_PIN, LCD_SCL_PIN);
+    Wire.setClock(50000);
+    Wire.setTimeOut(50);
     lcd->backlight();
     lcd->createChar(0, GLYPH_LOCK);
     lcd->createChar(1, GLYPH_ALERT);
     lcd->createChar(2, GLYPH_WIFI);
     lcd->createChar(3, GLYPH_AI);
     lcd->clear();
+    lastLcdReinitMs = millis();
     Serial.println("[LCD] Display initialized!");
 }
 
+void reinitLcdHardware(bool logMsg) {
+    if (lcd == nullptr || lcdAddr == 0) return;
+    Wire.begin(LCD_SDA_PIN, LCD_SCL_PIN);
+    Wire.setClock(50000);
+    Wire.setTimeOut(50);
+    Wire.beginTransmission(lcdAddr);
+    if (Wire.endTransmission() != 0) {
+        if (logMsg) Serial.println("[LCD] I2C NACK during reinit check.");
+        return;
+    }
+    lcd->init();
+    Wire.begin(LCD_SDA_PIN, LCD_SCL_PIN);
+    Wire.setClock(50000);
+    Wire.setTimeOut(50);
+    lcd->backlight();
+    lcd->createChar(0, GLYPH_LOCK);
+    lcd->createChar(1, GLYPH_ALERT);
+    lcd->createChar(2, GLYPH_WIFI);
+    lcd->createChar(3, GLYPH_AI);
+    lastRenderedIcon = 255;
+    lastRenderedLine0 = "";
+    lastRenderedLine1 = "";
+    lastLcdReinitMs = millis();
+    if (logMsg) Serial.println("[LCD] 4-bit HD44780 re-sync complete.");
+    updateLcdDisplay(true);
+}
+
 void writeLcdLines(uint8_t icon0, const String& rawLine0, const String& rawLine1, bool force) {
-    currentLcdLine0 = rawLine0;
-    currentLcdLine1 = rawLine1;
+    currentLcdLine0 = sanitizeLcdAscii(rawLine0);
+    currentLcdLine1 = sanitizeLcdAscii(rawLine1);
     if (lcd == nullptr) return;
 
-    String f0 = (icon0 <= 3) ? pad16(rawLine0, 14) : pad16(rawLine0, 16);
-    String f1 = pad16(rawLine1, 16);
+    String f0 = (icon0 <= 3) ? pad16(currentLcdLine0, 14) : pad16(currentLcdLine0, 16);
+    String f1 = pad16(currentLcdLine1, 16);
 
     if (!force && icon0 == lastRenderedIcon && f0 == lastRenderedLine0 && f1 == lastRenderedLine1) {
         return;
@@ -337,24 +402,61 @@ void writeLcdLines(uint8_t icon0, const String& rawLine0, const String& rawLine1
     lastRenderedLine1 = f1;
 }
 
+// Thread-safe queue so RTOS network callbacks never touch I2C directly
+void queueLcdBanner(uint8_t icon0, const String& l0, const String& l1, bool blinkAlert) {
+    portENTER_CRITICAL(&lcdMux);
+    pendingBannerIcon = icon0;
+    pendingBannerL0 = sanitizeLcdAscii(l0);
+    pendingBannerL1 = sanitizeLcdAscii(l1);
+    pendingBannerBlink = blinkAlert;
+    pendingBannerFlag = true;
+    portEXIT_CRITICAL(&lcdMux);
+}
+
 void triggerLcdBanner(uint8_t icon0, const String& l0, const String& l1, bool blinkAlert) {
     lcdAlertIcon = icon0;
-    lcdAlertLine0 = l0;
-    lcdAlertLine1 = l1;
+    lcdAlertLine0 = sanitizeLcdAscii(l0);
+    lcdAlertLine1 = sanitizeLcdAscii(l1);
     lcdAlertUntilMs = millis() + LCD_ALERT_MS;
     if (lcd != nullptr && blinkAlert) {
         for (int i = 0; i < 2; i++) {
             lcd->noBacklight();
-            delay(85);
+            delay(75);
             lcd->backlight();
-            delay(85);
+            delay(75);
         }
     }
     writeLcdLines(lcdAlertIcon, lcdAlertLine0, lcdAlertLine1, true);
 }
 
+void drainPendingLcdBanner() {
+    bool hasPending = false;
+    uint8_t icon = 0;
+    String l0, l1;
+    bool blink = false;
+    portENTER_CRITICAL(&lcdMux);
+    if (pendingBannerFlag) {
+        hasPending = true;
+        icon = pendingBannerIcon;
+        l0 = pendingBannerL0;
+        l1 = pendingBannerL1;
+        blink = pendingBannerBlink;
+        pendingBannerFlag = false;
+    }
+    portEXIT_CRITICAL(&lcdMux);
+    if (hasPending) {
+        triggerLcdBanner(icon, l0, l1, blink);
+    }
+}
+
 void updateLcdDisplay(bool force) {
+    drainPendingLcdBanner();
     unsigned long now = millis();
+    if (lastLcdReinitMs > 0 && (now - lastLcdReinitMs >= LCD_REINIT_MS)) {
+        lastLcdReinitMs = now;
+        reinitLcdHardware(false);
+        return;
+    }
     if (lcdAlertUntilMs > now) {
         writeLcdLines(lcdAlertIcon, lcdAlertLine0, lcdAlertLine1, force);
         return;
@@ -372,7 +474,7 @@ void updateLcdDisplay(bool force) {
     if (lcdPage == 0) {
         icon = 0; // Lock
         if (naptActive && staConnected) {
-            l0 = "SAFE UPLINK";
+            l0 = demoThreatActive ? "DODGED! NAPT OK" : "SAFE UPLINK";
             String shortSsid = targetUplinkSsid;
             if (shortSsid.length() > 11) shortSsid = shortSsid.substring(0, 11);
             l1 = shortSsid + " " + String(targetUplinkRssi) + "d";
@@ -676,7 +778,7 @@ void onNetworkEvent(arduino_event_id_t event, arduino_event_info_t info) {
                     Serial.println("[GW-NAPT] NAPT ENABLED -> Safe Uplink " + curSsid +
                                    " [" + curBssid + "] IP=" + upstreamIpStr +
                                    " DNS=" + WiFi.dnsIP().toString());
-                    triggerLcdBanner(0, "SAFE UPLINK ON", curSsid.substring(0, 16), false);
+                    queueLcdBanner(0, "SAFE UPLINK ON", curSsid.substring(0, 16), false);
                 } else {
                     naptActive = false;
                     uplinkState = "NAPT_ERR";
@@ -830,11 +932,59 @@ void emitLocalSoftApObservation() {
     Serial.println("---");
 }
 
+void refreshConnectedClients() {
+    wifi_sta_list_t staList;
+    memset(&staList, 0, sizeof(staList));
+    if (esp_wifi_ap_get_sta_list(&staList) != ESP_OK) {
+        return;
+    }
+
+    int count = staList.num;
+    if (count > MAX_CLIENTS) count = MAX_CLIENTS;
+
+    esp_netif_pair_mac_ip_t pairs[MAX_CLIENTS];
+    memset(pairs, 0, sizeof(pairs));
+    for (int i = 0; i < count; i++) {
+        memcpy(pairs[i].mac, staList.sta[i].mac, 6);
+    }
+    esp_netif_t* apNetif = WiFi.AP.netif();
+    if (apNetif != nullptr && count > 0) {
+        esp_netif_dhcps_get_clients_by_mac(apNetif, count, pairs);
+    }
+
+    ConnectedClient prev[MAX_CLIENTS];
+    int prevCount = connectedClientCount;
+    for (int i = 0; i < prevCount; i++) prev[i] = connectedClients[i];
+
+    unsigned long now = millis();
+    connectedClientCount = count;
+    for (int i = 0; i < count; i++) {
+        char macBuf[18];
+        snprintf(macBuf, sizeof(macBuf), "%02X:%02X:%02X:%02X:%02X:%02X",
+                 staList.sta[i].mac[0], staList.sta[i].mac[1], staList.sta[i].mac[2],
+                 staList.sta[i].mac[3], staList.sta[i].mac[4], staList.sta[i].mac[5]);
+        String macStr = String(macBuf);
+        IPAddress clientIp(pairs[i].ip.addr);
+        unsigned long joined = now;
+        for (int p = 0; p < prevCount; p++) {
+            if (prev[p].mac == macStr) {
+                joined = prev[p].joinedMs;
+                break;
+            }
+        }
+        connectedClients[i].mac = macStr;
+        connectedClients[i].ip = (pairs[i].ip.addr != 0) ? clientIp.toString() : "DHCP-Pending";
+        connectedClients[i].rssi = staList.sta[i].rssi;
+        connectedClients[i].joinedMs = joined;
+    }
+}
+
 void emitGatewayStatus() {
+    refreshConnectedClients();
     String line = "[ESP32-GW-STATUS]"
         " AP_SSID=" + sanitizeToken(String(GW_AP_SSID)) +
         " AP_IP=" + apIp.toString() +
-        " CLIENTS=" + String(WiFi.AP.stationCount()) +
+        " CLIENTS=" + String(connectedClientCount) +
         " UPLINK=" + uplinkState +
         " UP_SSID=" + sanitizeToken(targetUplinkSsid.length() ? targetUplinkSsid : "NONE") +
         " UP_BSSID=" + (targetUplinkBssid.length() ? targetUplinkBssid : "NONE") +
@@ -846,9 +996,17 @@ void emitGatewayStatus() {
         " THREATS=" + String(lastThreatCount) +
         " MAX_AI=" + String(lastMaxAiRisk) +
         " STRICT=" + String(strictZeroTrust ? 1 : 0) +
+        " DEMO=" + String(demoThreatActive ? 1 : 0) +
         " LCD1=" + sanitizeToken(currentLcdLine0) +
         " LCD2=" + sanitizeToken(currentLcdLine1);
     Serial.println(line);
+
+    String clLine = "[ESP32-GW-CLIENTS] ";
+    for (int i = 0; i < connectedClientCount; i++) {
+        if (i > 0) clLine += ";";
+        clLine += connectedClients[i].mac + "@" + connectedClients[i].ip + "@" + String(connectedClients[i].rssi);
+    }
+    Serial.println(clLine);
 }
 
 void performAirspaceScan() {
@@ -882,12 +1040,38 @@ void performAirspaceScan() {
         scanCache[count].rssi = rssi;
         scanCache[count].channel = ch;
         scanCache[count].encryption = enc;
+        scanCache[count].isDemo = false;
         tmpSsids[count] = ssid;
         tmpCh[count] = ch;
         count++;
     }
-    scanCacheCount = count;
     WiFi.scanDelete();
+
+    if (demoThreatActive) {
+        String targetSsid = (ruleCount > 0) ? rules[0].ssid : "Tharun's F16";
+        String baseNoQuote = targetSsid;
+        baseNoQuote.replace("'", "");
+        baseNoQuote.replace(" ", "_");
+        struct DemoSeed { String s; String b; int r; int c; String e; };
+        DemoSeed seeds[4] = {
+            { targetSsid, "DE:AD:BE:EF:11:01", -30, 6, "OPEN" },
+            { targetSsid, "02:FA:CE:22:02:99", -28, 6, "WPA2" },
+            { baseNoQuote + "_Free", "AA:11:22:33:44:03", -36, 11, "OPEN" },
+            { "Campus_Free_5G", "06:99:88:77:66:04", -40, 1, "OPEN" }
+        };
+        for (int d = 0; d < 4 && count < MAX_SCAN_CACHE; d++) {
+            scanCache[count].ssid = seeds[d].s;
+            scanCache[count].bssid = seeds[d].b;
+            scanCache[count].rssi = seeds[d].r;
+            scanCache[count].channel = seeds[d].c;
+            scanCache[count].encryption = seeds[d].e;
+            scanCache[count].isDemo = true;
+            tmpSsids[count] = seeds[d].s;
+            tmpCh[count] = seeds[d].c;
+            count++;
+        }
+    }
+    scanCacheCount = count;
 
     lastSafeCount = 0;
     lastBlockedCount = 0;
@@ -922,7 +1106,7 @@ void performAirspaceScan() {
         }
 
         // Standard 5-line RogueEye serial observation block
-        Serial.println("[ESP32-OTA-SCAN]");
+        Serial.println(ap.isDemo ? "[ESP32-DEMO-THREAT]" : "[ESP32-OTA-SCAN]");
         Serial.println("SSID: " + ap.ssid);
         Serial.println("BSSID: " + ap.bssid);
         Serial.println("RSSI: " + String(ap.rssi) + " dBm");
@@ -940,8 +1124,12 @@ void performAirspaceScan() {
 
     if (lastThreatCount > 0 && topThreatSig.length() > 0 && topThreatSig != lastAlertSignature) {
         lastAlertSignature = topThreatSig;
-        triggerLcdBanner(1, "ROGUE BLOCKED!",
-                         lastThreatSsid.substring(0, 10) + " AI:" + String(lastMaxAiRisk), true);
+        if (demoThreatActive) {
+            triggerLcdBanner(1, String(lastThreatCount) + " THREATS BLK!", "DODGED! NAPT:" + String(naptActive ? "ON" : "OF"), true);
+        } else {
+            triggerLcdBanner(1, "ROGUE BLOCKED!",
+                             lastThreatSsid.substring(0, 10) + " AI:" + String(lastMaxAiRisk), true);
+        }
     }
 
     evaluateAndControlUplink();
@@ -963,6 +1151,19 @@ void handleSerialCommand(String cmd) {
         connectRequestedNow = true;
     } else if (cmd == "CMD:DISCONNECT_UPLINK") {
         cutUplink("Dashboard command");
+    } else if (cmd == "CMD:LCD_RESET") {
+        reinitLcdHardware(true);
+        emitGatewayStatus();
+    } else if (cmd == "CMD:DEMO_START") {
+        demoThreatActive = true;
+        lastAlertSignature = "";
+        scanRequestedNow = true;
+        Serial.println("[DEMO] Multi-Fake-Endpoint Evil Twin Demo STARTED (4 simulated threats).");
+    } else if (cmd == "CMD:DEMO_STOP") {
+        demoThreatActive = false;
+        lastAlertSignature = "";
+        scanRequestedNow = true;
+        Serial.println("[DEMO] Multi-Fake-Endpoint Evil Twin Demo STOPPED.");
     } else if (cmd == "CMD:RULE_CLEAR") {
         ruleCount = 0;
         saveRulesToNvs();
@@ -1054,6 +1255,7 @@ String buildStatusJson() {
     j += "\"upstreamIp\":\"" + jsonEscape(upstreamIpStr) + "\",";
     j += "\"naptActive\":" + String(naptActive ? "true" : "false") + ",";
     j += "\"strictZeroTrust\":" + String(strictZeroTrust ? "true" : "false") + ",";
+    j += "\"demoThreatActive\":" + String(demoThreatActive ? "true" : "false") + ",";
     j += "\"ruleCount\":" + String(ruleCount) + ",";
     j += "\"safeCount\":" + String(lastSafeCount) + ",";
     j += "\"blockedCount\":" + String(lastBlockedCount) + ",";
@@ -1078,6 +1280,24 @@ String buildScanJson() {
         j += "\"aiRisk\":" + String(scanCache[i].aiRisk) + ",";
         j += "\"classification\":\"" + jsonEscape(scanCache[i].classification) + "\",";
         j += "\"reason\":\"" + jsonEscape(scanCache[i].reason) + "\"";
+        j += "}";
+    }
+    j += "]";
+    return j;
+}
+
+String buildClientsJson() {
+    refreshConnectedClients();
+    unsigned long now = millis();
+    String j = "[";
+    for (int i = 0; i < connectedClientCount; i++) {
+        if (i > 0) j += ",";
+        unsigned long sec = (now >= connectedClients[i].joinedMs) ? ((now - connectedClients[i].joinedMs) / 1000) : 0;
+        j += "{";
+        j += "\"mac\":\"" + jsonEscape(connectedClients[i].mac) + "\",";
+        j += "\"ip\":\"" + jsonEscape(connectedClients[i].ip) + "\",";
+        j += "\"rssi\":" + String(connectedClients[i].rssi) + ",";
+        j += "\"connectedSec\":" + String(sec);
         j += "}";
     }
     j += "]";
@@ -1136,8 +1356,21 @@ th,td{padding:7px 8px;border-bottom:1px solid #1f2937;text-align:left}
       <div class="lcd"><div id="l0">LOADING...</div><div id="l1">192.168.4.1</div></div>
       <button onclick="act('scan')">Scan Airspace</button>
       <button onclick="act('connect')">Connect Safe AP</button>
+      <button onclick="act('lcd_reset')">Reset LCD</button>
       <button class="danger" onclick="act('disconnect')">Cut Uplink</button>
     </div>
+    <div class="row" style="align-items:center;border-top:1px solid #1f2937;padding-top:10px">
+      <span style="font-size:13px;color:#cbd5e1"><b>Consent Evil Twin Demo:</b></span>
+      <button id="btnDemoStart" style="background:#7c3aed;border-color:#7c3aed" onclick="demoMode('start')">Launch 4 Fake Endpoints</button>
+      <button id="btnDemoStop" onclick="demoMode('stop')">Stop Demo</button>
+      <span id="demoStatus" style="font-size:12px;color:#94a3b8"></span>
+    </div>
+  </div>
+  <div class="card">
+    <h2>Connected Devices on RogueEye-Gateway (Up to 8 Laptops &amp; Phones)</h2>
+    <div style="font-size:12.5px;color:#94a3b8">Connect any laptop or phone to <b>RogueEye-Gateway</b> (password <code>RogueEye123</code>) to protect it behind this gateway.</div>
+    <table><thead><tr><th>#</th><th>Device MAC</th><th>Assigned IP</th><th>Wi-Fi RSSI</th><th>Session</th><th>Protection</th></tr></thead>
+    <tbody id="clientTbl"></tbody></table>
   </div>
   <div class="card">
     <h2>Airspace &amp; Edge AI Verdict</h2>
@@ -1160,12 +1393,19 @@ th,td{padding:7px 8px;border-bottom:1px solid #1f2937;text-align:left}
 <script>
 const esc = s => String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const refresh = async () => {
-  const [st,sc,rl]=await Promise.all([fetch('/api/status').then(r=>r.json()),fetch('/api/scan').then(r=>r.json()),fetch('/api/rules').then(r=>r.json())]);
+  const [st,sc,rl,cl]=await Promise.all([
+    fetch('/api/status').then(r=>r.json()),
+    fetch('/api/scan').then(r=>r.json()),
+    fetch('/api/rules').then(r=>r.json()),
+    fetch('/api/clients').then(r=>r.json())
+  ]);
   window._sc=sc; window._rl=rl;
-  document.getElementById('gwMeta').innerText=`AP: ${st.apSsid} (${st.apIp}) | Uplink: ${st.uplinkState} ${st.upstreamSsid||''} | NAPT: ${st.naptActive?'ON':'OFF'} | Clients: ${st.clients} | Max AI Risk: ${st.maxAiRisk}`;
+  document.getElementById('gwMeta').innerText=`AP: ${st.apSsid} (${st.apIp}) | Uplink: ${st.uplinkState} ${st.upstreamSsid||''} | NAPT: ${st.naptActive?'ON':'OFF'} | Clients: ${st.clients}/8 | Max AI Risk: ${st.maxAiRisk}`;
   document.getElementById('naptBanner').style.display=st.naptActive?'none':'block';
+  document.getElementById('demoStatus').innerText=st.demoThreatActive?'DEMO ACTIVE: 4 simulated Evil Twin/rogue endpoints injected & dodged!':'Demo idle';
   document.getElementById('l0').innerText=st.lcdLine1||'';
   document.getElementById('l1').innerText=st.lcdLine2||'';
+  document.getElementById('clientTbl').innerHTML=cl.length?cl.map((c,i)=>`<tr><td>${i+1}</td><td><code>${esc(c.mac)}</code></td><td><code>${esc(c.ip)}</code></td><td>${c.rssi} dBm</td><td>${c.connectedSec}s</td><td class="${st.naptActive?'ok':'bad'}">${st.naptActive?'NAPT Protected':'Locked Safe'}</td></tr>`).join(''):'<tr><td colspan="6" style="color:#94a3b8">No clients detected yet.</td></tr>';
   document.getElementById('scanTbl').innerHTML=sc.map((a,i)=>`<tr><td><b>${esc(a.ssid)}</b></td><td><code>${esc(a.bssid)}</code></td><td>${a.rssi} dBm</td><td>${a.channel}</td><td>${a.aiRisk}/100</td><td class="${a.classification==='SAFE_TRUSTED'?'ok':'bad'}">${esc(a.classification)}</td><td><button onclick="trustAp(${i})">${a.classification==='SAFE_TRUSTED'?'Set Password':'Trust'}</button></td></tr>`).join('');
   document.getElementById('ruleTbl').innerHTML=rl.map((r,i)=>`<tr><td><b>${esc(r.ssid)}</b></td><td><code>${esc(r.bssid)}</code></td><td>${esc(r.expectedEnc)}</td><td>${r.maxAiRisk}</td><td>${r.hasPassphrase?'Saved':'None'}</td><td><button class="danger" onclick="delRule(${i})">Del</button></td></tr>`).join('');
 };
@@ -1177,6 +1417,7 @@ window.trustAp = i => {
   document.getElementById('rPass').focus();
 };
 window.act = async a => {await fetch('/api/action?cmd='+encodeURIComponent(a),{method:'POST'});setTimeout(refresh,600);};
+window.demoMode = async m => {await fetch('/api/demo?mode='+encodeURIComponent(m),{method:'POST'});setTimeout(refresh,1200);};
 window.addRule = async () => {
   const p=new URLSearchParams({ssid:rSsid.value,bssid:rBssid.value,enc:rEnc.value,pass:rPass.value});
   await fetch('/api/rules?'+p.toString(),{method:'POST'});
@@ -1210,6 +1451,23 @@ void setupPortalWebServer() {
         sendCorsHeaders();
         portalServer.send(200, "application/json", buildRulesJson());
     });
+    portalServer.on("/api/clients", HTTP_GET, []() {
+        sendCorsHeaders();
+        portalServer.send(200, "application/json", buildClientsJson());
+    });
+    portalServer.on("/api/demo", HTTP_POST, []() {
+        sendCorsHeaders();
+        String mode = portalServer.arg("mode");
+        if (mode == "stop") {
+            demoThreatActive = false;
+            lastAlertSignature = "";
+        } else {
+            demoThreatActive = true;
+            lastAlertSignature = "";
+        }
+        scanRequestedNow = true;
+        portalServer.send(200, "application/json", String("{\"demoThreatActive\":") + (demoThreatActive ? "true}" : "false}"));
+    });
     portalServer.on("/api/rules", HTTP_POST, []() {
         sendCorsHeaders();
         String ssid = portalServer.arg("ssid");
@@ -1240,6 +1498,8 @@ void setupPortalWebServer() {
             connectRequestedNow = true;
         } else if (cmd == "disconnect") {
             cutUplink("Web portal action");
+        } else if (cmd == "lcd_reset") {
+            reinitLcdHardware(true);
         } else if (cmd == "strict") {
             strictZeroTrust = !strictZeroTrust;
             saveRulesToNvs();
@@ -1280,7 +1540,7 @@ void setup() {
 
     WiFi.AP.begin();
     WiFi.AP.config(apIp, apIp, apMask, apLeaseStart, apDns);
-    bool apStarted = WiFi.AP.create(GW_AP_SSID, GW_AP_PASS, activeApChannel, 0, 4);
+    bool apStarted = WiFi.AP.create(GW_AP_SSID, GW_AP_PASS, activeApChannel, 0, MAX_CLIENTS);
     delay(250);
 
     softApBssid = normalizeMac(WiFi.softAPmacAddress());
@@ -1315,6 +1575,11 @@ void loop() {
     if (connectRequestedNow) {
         connectRequestedNow = false;
         evaluateAndControlUplink();
+    }
+
+    if (now - lastClientRefreshMs >= 2000) {
+        lastClientRefreshMs = now;
+        refreshConnectedClients();
     }
 
     updateLcdDisplay(false);
