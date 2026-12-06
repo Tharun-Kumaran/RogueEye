@@ -38,7 +38,7 @@ static const int   LCD_SCL_PIN       = 9;
 static const int   MAX_RULES         = 12;
 static const int   MAX_SCAN_CACHE    = 32;
 static const unsigned long SCAN_INTERVAL_IDLE_MS   = 8000;
-static const unsigned long SCAN_INTERVAL_UPLINK_MS = 15000;
+static const unsigned long SCAN_INTERVAL_UPLINK_MS = 45000;
 static const unsigned long LCD_ROTATE_MS           = 3500;
 static const unsigned long LCD_ALERT_MS            = 6000;
 // =====================================================================
@@ -674,7 +674,8 @@ void onNetworkEvent(arduino_event_id_t event, arduino_event_info_t info) {
                     naptActive = true;
                     uplinkState = "SAFE_UPLINK";
                     Serial.println("[GW-NAPT] NAPT ENABLED -> Safe Uplink " + curSsid +
-                                   " [" + curBssid + "] IP=" + upstreamIpStr);
+                                   " [" + curBssid + "] IP=" + upstreamIpStr +
+                                   " DNS=" + WiFi.dnsIP().toString());
                     triggerLcdBanner(0, "SAFE UPLINK ON", curSsid.substring(0, 16), false);
                 } else {
                     naptActive = false;
@@ -1128,6 +1129,9 @@ th,td{padding:7px 8px;border-bottom:1px solid #1f2937;text-align:left}
   <div class="card">
     <h1>RogueEye Zero-Trust ESP32-S3 Gateway</h1>
     <div id="gwMeta" style="color:#94a3b8;font-size:13px">Loading live gateway state...</div>
+    <div id="naptBanner" style="display:none;margin-top:8px;padding:9px 12px;border-radius:8px;background:#451a03;border:1px solid #d97706;color:#fde68a;font-size:13px">
+      <strong>Internet Locked (NAPT OFF):</strong> Click <b>Trust / Set Password</b> on a SAFE_TRUSTED network below (or add a rule with its Wi-Fi password) to turn internet ON.
+    </div>
     <div class="row" style="align-items:center">
       <div class="lcd"><div id="l0">LOADING...</div><div id="l1">192.168.4.1</div></div>
       <button onclick="act('scan')">Scan Airspace</button>
@@ -1154,21 +1158,36 @@ th,td{padding:7px 8px;border-bottom:1px solid #1f2937;text-align:left}
   </div>
 </div>
 <script>
-async function refresh(){
+const esc = s => String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const refresh = async () => {
   const [st,sc,rl]=await Promise.all([fetch('/api/status').then(r=>r.json()),fetch('/api/scan').then(r=>r.json()),fetch('/api/rules').then(r=>r.json())]);
+  window._sc=sc; window._rl=rl;
   document.getElementById('gwMeta').innerText=`AP: ${st.apSsid} (${st.apIp}) | Uplink: ${st.uplinkState} ${st.upstreamSsid||''} | NAPT: ${st.naptActive?'ON':'OFF'} | Clients: ${st.clients} | Max AI Risk: ${st.maxAiRisk}`;
+  document.getElementById('naptBanner').style.display=st.naptActive?'none':'block';
   document.getElementById('l0').innerText=st.lcdLine1||'';
   document.getElementById('l1').innerText=st.lcdLine2||'';
-  document.getElementById('scanTbl').innerHTML=sc.map(a=>`<tr><td><b>${a.ssid}</b></td><td><code>${a.bssid}</code></td><td>${a.rssi} dBm</td><td>${a.channel}</td><td>${a.aiRisk}/100</td><td class="${a.classification==='SAFE_TRUSTED'?'ok':'bad'}">${a.classification}</td><td><button onclick="trustAp('${a.ssid}','${a.bssid}','${a.encryption}')">Trust</button></td></tr>`).join('');
-  document.getElementById('ruleTbl').innerHTML=rl.map(r=>`<tr><td><b>${r.ssid}</b></td><td><code>${r.bssid}</code></td><td>${r.expectedEnc}</td><td>${r.maxAiRisk}</td><td>${r.hasPassphrase?'Saved':'None'}</td><td><button class="danger" onclick="delRule('${r.ssid}','${r.bssid}')">Del</button></td></tr>`).join('');
-}
-function trustAp(s,b,e){document.getElementById('rSsid').value=s;document.getElementById('rBssid').value=b;document.getElementById('rEnc').value=e==='OPEN'?'OPEN':'SECURED';}
-async function act(a){await fetch('/api/action?cmd='+encodeURIComponent(a),{method:'POST'});setTimeout(refresh,600);}
-async function addRule(){
+  document.getElementById('scanTbl').innerHTML=sc.map((a,i)=>`<tr><td><b>${esc(a.ssid)}</b></td><td><code>${esc(a.bssid)}</code></td><td>${a.rssi} dBm</td><td>${a.channel}</td><td>${a.aiRisk}/100</td><td class="${a.classification==='SAFE_TRUSTED'?'ok':'bad'}">${esc(a.classification)}</td><td><button onclick="trustAp(${i})">${a.classification==='SAFE_TRUSTED'?'Set Password':'Trust'}</button></td></tr>`).join('');
+  document.getElementById('ruleTbl').innerHTML=rl.map((r,i)=>`<tr><td><b>${esc(r.ssid)}</b></td><td><code>${esc(r.bssid)}</code></td><td>${esc(r.expectedEnc)}</td><td>${r.maxAiRisk}</td><td>${r.hasPassphrase?'Saved':'None'}</td><td><button class="danger" onclick="delRule(${i})">Del</button></td></tr>`).join('');
+};
+window.trustAp = i => {
+  const a=window._sc&&window._sc[i]; if(!a)return;
+  document.getElementById('rSsid').value=a.ssid;
+  document.getElementById('rBssid').value=a.bssid;
+  document.getElementById('rEnc').value=a.encryption==='OPEN'?'OPEN':'SECURED';
+  document.getElementById('rPass').focus();
+};
+window.act = async a => {await fetch('/api/action?cmd='+encodeURIComponent(a),{method:'POST'});setTimeout(refresh,600);};
+window.addRule = async () => {
   const p=new URLSearchParams({ssid:rSsid.value,bssid:rBssid.value,enc:rEnc.value,pass:rPass.value});
-  await fetch('/api/rules?'+p.toString(),{method:'POST'});refresh();
-}
-async function delRule(s,b){await fetch('/api/rules?ssid='+encodeURIComponent(s)+'&bssid='+encodeURIComponent(b),{method:'DELETE'});refresh();}
+  await fetch('/api/rules?'+p.toString(),{method:'POST'});
+  document.getElementById('rPass').value='';
+  setTimeout(refresh,1200);
+};
+window.delRule = async i => {
+  const r=window._rl&&window._rl[i]; if(!r)return;
+  await fetch('/api/rules?ssid='+encodeURIComponent(r.ssid)+'&bssid='+encodeURIComponent(r.bssid),{method:'DELETE'});
+  refresh();
+};
 refresh();setInterval(refresh,3500);
 </script>
 </body>
@@ -1201,6 +1220,7 @@ void setupPortalWebServer() {
         String pass = portalServer.arg("pass");
         bool ok = upsertRule(ssid, bssid, enc, mesh, maxRisk, pass, true);
         scanRequestedNow = true;
+        connectRequestedNow = true;
         portalServer.send(ok ? 200 : 400, "application/json", ok ? "{\"status\":\"OK\"}" : "{\"error\":\"Invalid rule\"}");
     });
     portalServer.on("/api/rules", HTTP_DELETE, []() {
