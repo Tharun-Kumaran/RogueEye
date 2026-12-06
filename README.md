@@ -22,4 +22,15 @@ docker compose up --build -d
 - **Device Onboarding Portal:** `http://localhost:8080/connect`
 - **MySQL 8.4 Database:** `localhost:3306` (auto-initialized from `docker/schema.sql`)
 
+## Easy 8-Client Onboarding
+- Connect up to **8 laptops and phones** to **`RogueEye-Gateway`** (password **`RogueEye123`**).
+- Scan the offline **Wi-Fi Auto-Join QR** or open **`http://192.168.4.1/join`** to register a friendly device name (persisted in ESP32 NVS), or download **`/download/wifi-join`** (`Join-RogueEye-WiFi.cmd`) on Windows.
+
+## Real Over-the-Air (OTA) 2.4 GHz Evil Twin Demo
+To broadcast **real 2.4 GHz fake endpoints** from your Windows laptop's Wi-Fi adapter (using standard Windows Mobile Hotspot API — zero packet injection) so the ESP32-S3 genuinely detects, scores, and dodges them over the air:
+```powershell
+.\Run-Real-OTA-Demo.cmd
+```
+(Automatically restores your original Windows Mobile Hotspot SSID and band on exit.)
+
 > **Hardware Note (Windows Host):** Plug your ESP32-S3 + 16×2 I²C LCD into USB (`COM5` CH343) and run `Launch-RogueEye.cmd` or `java -cp "target/classes;..." com.rogueeye.RogueEyeServer` natively on Windows to bridge USB Serial telemetry + NVS rule sync alongside Docker or local MySQL (`MySQL80`). If MySQL is temporarily unreachable, `DatabaseStorage` automatically falls back to in-memory storage without failing requests.

@@ -77,9 +77,16 @@ struct ScannedApInfo {
 struct ConnectedClient {
     String mac;
     String ip;
+    String name;
     int rssi;
     unsigned long joinedMs;
 };
+
+struct ClientNameEntry {
+    String mac;
+    String name;
+};
+static const int MAX_CLIENT_NAMES = 16;
 
 // Custom 5x8 LCD characters (slots 0..3)
 static uint8_t GLYPH_LOCK[8] = {
@@ -160,6 +167,8 @@ static String serialCmdBuf = "";
 // Multi-device client monitor + Consent-based demo mode
 static ConnectedClient connectedClients[MAX_CLIENTS];
 static int connectedClientCount = 0;
+static ClientNameEntry clientNames[MAX_CLIENT_NAMES];
+static int clientNameCount = 0;
 static unsigned long lastClientRefreshMs = 0;
 static bool demoThreatActive = false;
 
@@ -692,18 +701,31 @@ void evaluateApWithEdgeAi(ScannedApInfo& ap, const String allSsids[], const int 
 
     // Signal 4: Levenshtein SSID Lookalike / Phishing Lure against trusted SSIDs (+25)
     if (!sameSsidInRules) {
+        auto normalizeBrand = [](const String& raw) {
+            String lo = raw;
+            lo.toLowerCase();
+            lo.replace("'s", "");
+            String alnum = "";
+            for (size_t k = 0; k < lo.length(); k++) {
+                char ch = lo[k];
+                if ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')) alnum += ch;
+            }
+            return alnum;
+        };
         String lowerSsid = ap.ssid;
         lowerSsid.toLowerCase();
+        String normSsid = normalizeBrand(ap.ssid);
         for (int i = 0; i < ruleCount; i++) {
             String tr = rules[i].ssid;
-            String lowerTr = tr;
-            lowerTr.toLowerCase();
+            String normTr = normalizeBrand(tr);
             int dist = levenshteinDistance(ap.ssid, tr);
-            bool lureSuffix = lowerSsid.indexOf(lowerTr) >= 0 &&
+            int normDist = levenshteinDistance(normSsid, normTr);
+            bool containsBrand = normTr.length() >= 3 && normSsid.indexOf(normTr) >= 0;
+            bool lureSuffix = containsBrand &&
                               (lowerSsid.indexOf("free") >= 0 || lowerSsid.indexOf("guest") >= 0 ||
                                lowerSsid.indexOf("login") >= 0 || lowerSsid.indexOf("5g") >= 0 ||
-                               lowerSsid.indexOf("wifi") >= 0);
-            if ((dist > 0 && dist <= 2) || lureSuffix) {
+                               lowerSsid.indexOf("wifi") >= 0 || normSsid.length() <= normTr.length() + 5);
+            if ((dist > 0 && dist <= 2) || (normDist > 0 && normDist <= 2) || lureSuffix) {
                 risk += 25;
                 reasons += "Lookalike of '" + tr + "'; ";
                 break;
@@ -932,6 +954,63 @@ void emitLocalSoftApObservation() {
     Serial.println("---");
 }
 
+void loadClientNamesFromNvs() {
+    prefs.begin("re_names", true);
+    int cnt = prefs.getInt("cnt", 0);
+    if (cnt > MAX_CLIENT_NAMES) cnt = MAX_CLIENT_NAMES;
+    clientNameCount = 0;
+    for (int i = 0; i < cnt; i++) {
+        String p = "n" + String(i) + "_";
+        String m = normalizeMac(prefs.getString((p + "m").c_str(), ""));
+        String nm = prefs.getString((p + "v").c_str(), "");
+        if (m.length() == 17 && nm.length() > 0) {
+            clientNames[clientNameCount].mac = m;
+            clientNames[clientNameCount].name = nm;
+            clientNameCount++;
+        }
+    }
+    prefs.end();
+}
+
+void saveClientName(const String& mac, const String& rawName) {
+    String cleanMac = normalizeMac(mac);
+    String cleanName = sanitizeToken(rawName);
+    cleanName.replace("@", " ");
+    cleanName.replace(";", " ");
+    cleanName.trim();
+    if (cleanName.length() > 24) cleanName = cleanName.substring(0, 24);
+    if (cleanMac.length() != 17 || cleanName.length() == 0) return;
+
+    int idx = -1;
+    for (int i = 0; i < clientNameCount; i++) {
+        if (clientNames[i].mac == cleanMac) { idx = i; break; }
+    }
+    if (idx < 0) {
+        if (clientNameCount < MAX_CLIENT_NAMES) idx = clientNameCount++;
+        else idx = 0;
+    }
+    clientNames[idx].mac = cleanMac;
+    clientNames[idx].name = cleanName;
+
+    prefs.begin("re_names", false);
+    prefs.clear();
+    prefs.putInt("cnt", clientNameCount);
+    for (int i = 0; i < clientNameCount; i++) {
+        String p = "n" + String(i) + "_";
+        prefs.putString((p + "m").c_str(), clientNames[i].mac);
+        prefs.putString((p + "v").c_str(), clientNames[i].name);
+    }
+    prefs.end();
+}
+
+String lookupClientName(const String& mac, int slotIndex) {
+    String cm = normalizeMac(mac);
+    for (int i = 0; i < clientNameCount; i++) {
+        if (clientNames[i].mac == cm) return clientNames[i].name;
+    }
+    return "Device-" + String(slotIndex + 1);
+}
+
 void refreshConnectedClients() {
     wifi_sta_list_t staList;
     memset(&staList, 0, sizeof(staList));
@@ -974,6 +1053,7 @@ void refreshConnectedClients() {
         }
         connectedClients[i].mac = macStr;
         connectedClients[i].ip = (pairs[i].ip.addr != 0) ? clientIp.toString() : "DHCP-Pending";
+        connectedClients[i].name = lookupClientName(macStr, i);
         connectedClients[i].rssi = staList.sta[i].rssi;
         connectedClients[i].joinedMs = joined;
     }
@@ -1004,7 +1084,10 @@ void emitGatewayStatus() {
     String clLine = "[ESP32-GW-CLIENTS] ";
     for (int i = 0; i < connectedClientCount; i++) {
         if (i > 0) clLine += ";";
-        clLine += connectedClients[i].mac + "@" + connectedClients[i].ip + "@" + String(connectedClients[i].rssi);
+        String nm = sanitizeToken(connectedClients[i].name);
+        nm.replace("@", " ");
+        nm.replace(";", " ");
+        clLine += connectedClients[i].mac + "@" + connectedClients[i].ip + "@" + String(connectedClients[i].rssi) + "@" + nm;
     }
     Serial.println(clLine);
 }
@@ -1296,6 +1379,7 @@ String buildClientsJson() {
         j += "{";
         j += "\"mac\":\"" + jsonEscape(connectedClients[i].mac) + "\",";
         j += "\"ip\":\"" + jsonEscape(connectedClients[i].ip) + "\",";
+        j += "\"name\":\"" + jsonEscape(connectedClients[i].name) + "\",";
         j += "\"rssi\":" + String(connectedClients[i].rssi) + ",";
         j += "\"connectedSec\":" + String(sec);
         j += "}";
@@ -1321,6 +1405,79 @@ String buildRulesJson() {
     j += "]";
     return j;
 }
+
+const char WIFI_QR_SVG[] PROGMEM = R"rawliteral(<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 33 33" width="136" height="136" style="background:#fff;border-radius:8px;shape-rendering:crispEdges"><path fill="#000" d="M2,2h1v1h-1zM3,2h1v1h-1zM4,2h1v1h-1zM5,2h1v1h-1zM6,2h1v1h-1zM7,2h1v1h-1zM8,2h1v1h-1zM10,2h1v1h-1zM15,2h1v1h-1zM16,2h1v1h-1zM17,2h1v1h-1zM18,2h1v1h-1zM20,2h1v1h-1zM21,2h1v1h-1zM24,2h1v1h-1zM25,2h1v1h-1zM26,2h1v1h-1zM27,2h1v1h-1zM28,2h1v1h-1zM29,2h1v1h-1zM30,2h1v1h-1zM2,3h1v1h-1zM8,3h1v1h-1zM10,3h1v1h-1zM13,3h1v1h-1zM14,3h1v1h-1zM15,3h1v1h-1zM18,3h1v1h-1zM19,3h1v1h-1zM21,3h1v1h-1zM24,3h1v1h-1zM30,3h1v1h-1zM2,4h1v1h-1zM4,4h1v1h-1zM5,4h1v1h-1zM6,4h1v1h-1zM8,4h1v1h-1zM10,4h1v1h-1zM11,4h1v1h-1zM14,4h1v1h-1zM16,4h1v1h-1zM17,4h1v1h-1zM19,4h1v1h-1zM20,4h1v1h-1zM22,4h1v1h-1zM24,4h1v1h-1zM26,4h1v1h-1zM27,4h1v1h-1zM28,4h1v1h-1zM30,4h1v1h-1zM2,5h1v1h-1zM4,5h1v1h-1zM5,5h1v1h-1zM6,5h1v1h-1zM8,5h1v1h-1zM10,5h1v1h-1zM11,5h1v1h-1zM12,5h1v1h-1zM14,5h1v1h-1zM16,5h1v1h-1zM17,5h1v1h-1zM20,5h1v1h-1zM21,5h1v1h-1zM24,5h1v1h-1zM26,5h1v1h-1zM27,5h1v1h-1zM28,5h1v1h-1zM30,5h1v1h-1zM2,6h1v1h-1zM4,6h1v1h-1zM5,6h1v1h-1zM6,6h1v1h-1zM8,6h1v1h-1zM11,6h1v1h-1zM12,6h1v1h-1zM14,6h1v1h-1zM15,6h1v1h-1zM16,6h1v1h-1zM17,6h1v1h-1zM18,6h1v1h-1zM20,6h1v1h-1zM22,6h1v1h-1zM24,6h1v1h-1zM26,6h1v1h-1zM27,6h1v1h-1zM28,6h1v1h-1zM30,6h1v1h-1zM2,7h1v1h-1zM8,7h1v1h-1zM10,7h1v1h-1zM11,7h1v1h-1zM12,7h1v1h-1zM15,7h1v1h-1zM18,7h1v1h-1zM20,7h1v1h-1zM21,7h1v1h-1zM24,7h1v1h-1zM30,7h1v1h-1zM2,8h1v1h-1zM3,8h1v1h-1zM4,8h1v1h-1zM5,8h1v1h-1zM6,8h1v1h-1zM7,8h1v1h-1zM8,8h1v1h-1zM10,8h1v1h-1zM12,8h1v1h-1zM14,8h1v1h-1zM16,8h1v1h-1zM18,8h1v1h-1zM20,8h1v1h-1zM22,8h1v1h-1zM24,8h1v1h-1zM25,8h1v1h-1zM26,8h1v1h-1zM27,8h1v1h-1zM28,8h1v1h-1zM29,8h1v1h-1zM30,8h1v1h-1zM12,9h1v1h-1zM13,9h1v1h-1zM16,9h1v1h-1zM19,9h1v1h-1zM20,9h1v1h-1zM22,9h1v1h-1zM2,10h1v1h-1zM3,10h1v1h-1zM6,10h1v1h-1zM7,10h1v1h-1zM8,10h1v1h-1zM12,10h1v1h-1zM14,10h1v1h-1zM19,10h1v1h-1zM21,10h1v1h-1zM22,10h1v1h-1zM25,10h1v1h-1zM27,10h1v1h-1zM28,10h1v1h-1zM29,10h1v1h-1zM30,10h1v1h-1zM2,11h1v1h-1zM4,11h1v1h-1zM5,11h1v1h-1zM6,11h1v1h-1zM7,11h1v1h-1zM10,11h1v1h-1zM17,11h1v1h-1zM18,11h1v1h-1zM23,11h1v1h-1zM24,11h1v1h-1zM26,11h1v1h-1zM27,11h1v1h-1zM3,12h1v1h-1zM7,12h1v1h-1zM8,12h1v1h-1zM10,12h1v1h-1zM11,12h1v1h-1zM12,12h1v1h-1zM17,12h1v1h-1zM19,12h1v1h-1zM20,12h1v1h-1zM22,12h1v1h-1zM23,12h1v1h-1zM26,12h1v1h-1zM27,12h1v1h-1zM30,12h1v1h-1zM2,13h1v1h-1zM5,13h1v1h-1zM6,13h1v1h-1zM7,13h1v1h-1zM11,13h1v1h-1zM14,13h1v1h-1zM16,13h1v1h-1zM19,13h1v1h-1zM23,13h1v1h-1zM25,13h1v1h-1zM29,13h1v1h-1zM2,14h1v1h-1zM6,14h1v1h-1zM7,14h1v1h-1zM8,14h1v1h-1zM9,14h1v1h-1zM13,14h1v1h-1zM17,14h1v1h-1zM19,14h1v1h-1zM23,14h1v1h-1zM25,14h1v1h-1zM26,14h1v1h-1zM29,14h1v1h-1zM2,15h1v1h-1zM3,15h1v1h-1zM4,15h1v1h-1zM5,15h1v1h-1zM9,15h1v1h-1zM10,15h1v1h-1zM12,15h1v1h-1zM14,15h1v1h-1zM15,15h1v1h-1zM16,15h1v1h-1zM17,15h1v1h-1zM18,15h1v1h-1zM20,15h1v1h-1zM23,15h1v1h-1zM25,15h1v1h-1zM26,15h1v1h-1zM27,15h1v1h-1zM3,16h1v1h-1zM6,16h1v1h-1zM8,16h1v1h-1zM11,16h1v1h-1zM12,16h1v1h-1zM13,16h1v1h-1zM14,16h1v1h-1zM16,16h1v1h-1zM17,16h1v1h-1zM18,16h1v1h-1zM19,16h1v1h-1zM20,16h1v1h-1zM22,16h1v1h-1zM23,16h1v1h-1zM24,16h1v1h-1zM26,16h1v1h-1zM28,16h1v1h-1zM30,16h1v1h-1zM3,17h1v1h-1zM4,17h1v1h-1zM6,17h1v1h-1zM7,17h1v1h-1zM10,17h1v1h-1zM13,17h1v1h-1zM16,17h1v1h-1zM18,17h1v1h-1zM19,17h1v1h-1zM20,17h1v1h-1zM22,17h1v1h-1zM23,17h1v1h-1zM25,17h1v1h-1zM26,17h1v1h-1zM27,17h1v1h-1zM30,17h1v1h-1zM2,18h1v1h-1zM4,18h1v1h-1zM6,18h1v1h-1zM7,18h1v1h-1zM8,18h1v1h-1zM10,18h1v1h-1zM11,18h1v1h-1zM12,18h1v1h-1zM14,18h1v1h-1zM16,18h1v1h-1zM18,18h1v1h-1zM19,18h1v1h-1zM21,18h1v1h-1zM22,18h1v1h-1zM23,18h1v1h-1zM25,18h1v1h-1zM28,18h1v1h-1zM30,18h1v1h-1zM2,19h1v1h-1zM7,19h1v1h-1zM9,19h1v1h-1zM10,19h1v1h-1zM11,19h1v1h-1zM15,19h1v1h-1zM18,19h1v1h-1zM21,19h1v1h-1zM24,19h1v1h-1zM26,19h1v1h-1zM28,19h1v1h-1zM4,20h1v1h-1zM7,20h1v1h-1zM8,20h1v1h-1zM11,20h1v1h-1zM12,20h1v1h-1zM17,20h1v1h-1zM18,20h1v1h-1zM20,20h1v1h-1zM22,20h1v1h-1zM30,20h1v1h-1zM4,21h1v1h-1zM5,21h1v1h-1zM7,21h1v1h-1zM9,21h1v1h-1zM10,21h1v1h-1zM12,21h1v1h-1zM14,21h1v1h-1zM16,21h1v1h-1zM18,21h1v1h-1zM19,21h1v1h-1zM20,21h1v1h-1zM22,21h1v1h-1zM25,21h1v1h-1zM2,22h1v1h-1zM3,22h1v1h-1zM6,22h1v1h-1zM7,22h1v1h-1zM8,22h1v1h-1zM9,22h1v1h-1zM10,22h1v1h-1zM12,22h1v1h-1zM13,22h1v1h-1zM14,22h1v1h-1zM16,22h1v1h-1zM17,22h1v1h-1zM18,22h1v1h-1zM19,22h1v1h-1zM21,22h1v1h-1zM22,22h1v1h-1zM23,22h1v1h-1zM24,22h1v1h-1zM25,22h1v1h-1zM26,22h1v1h-1zM29,22h1v1h-1zM10,23h1v1h-1zM12,23h1v1h-1zM14,23h1v1h-1zM15,23h1v1h-1zM17,23h1v1h-1zM20,23h1v1h-1zM21,23h1v1h-1zM22,23h1v1h-1zM26,23h1v1h-1zM27,23h1v1h-1zM29,23h1v1h-1zM2,24h1v1h-1zM3,24h1v1h-1zM4,24h1v1h-1zM5,24h1v1h-1zM6,24h1v1h-1zM7,24h1v1h-1zM8,24h1v1h-1zM13,24h1v1h-1zM14,24h1v1h-1zM15,24h1v1h-1zM17,24h1v1h-1zM18,24h1v1h-1zM19,24h1v1h-1zM21,24h1v1h-1zM22,24h1v1h-1zM24,24h1v1h-1zM26,24h1v1h-1zM28,24h1v1h-1zM30,24h1v1h-1zM2,25h1v1h-1zM8,25h1v1h-1zM10,25h1v1h-1zM11,25h1v1h-1zM17,25h1v1h-1zM18,25h1v1h-1zM19,25h1v1h-1zM20,25h1v1h-1zM21,25h1v1h-1zM22,25h1v1h-1zM26,25h1v1h-1zM27,25h1v1h-1zM30,25h1v1h-1zM2,26h1v1h-1zM4,26h1v1h-1zM5,26h1v1h-1zM6,26h1v1h-1zM8,26h1v1h-1zM10,26h1v1h-1zM12,26h1v1h-1zM13,26h1v1h-1zM16,26h1v1h-1zM18,26h1v1h-1zM19,26h1v1h-1zM21,26h1v1h-1zM22,26h1v1h-1zM23,26h1v1h-1zM24,26h1v1h-1zM25,26h1v1h-1zM26,26h1v1h-1zM28,26h1v1h-1zM29,26h1v1h-1zM30,26h1v1h-1zM2,27h1v1h-1zM4,27h1v1h-1zM5,27h1v1h-1zM6,27h1v1h-1zM8,27h1v1h-1zM13,27h1v1h-1zM14,27h1v1h-1zM15,27h1v1h-1zM18,27h1v1h-1zM19,27h1v1h-1zM22,27h1v1h-1zM23,27h1v1h-1zM26,27h1v1h-1zM28,27h1v1h-1zM30,27h1v1h-1zM2,28h1v1h-1zM4,28h1v1h-1zM5,28h1v1h-1zM6,28h1v1h-1zM8,28h1v1h-1zM11,28h1v1h-1zM12,28h1v1h-1zM13,28h1v1h-1zM14,28h1v1h-1zM15,28h1v1h-1zM17,28h1v1h-1zM19,28h1v1h-1zM21,28h1v1h-1zM23,28h1v1h-1zM27,28h1v1h-1zM28,28h1v1h-1zM29,28h1v1h-1zM30,28h1v1h-1zM2,29h1v1h-1zM8,29h1v1h-1zM10,29h1v1h-1zM16,29h1v1h-1zM18,29h1v1h-1zM19,29h1v1h-1zM20,29h1v1h-1zM21,29h1v1h-1zM22,29h1v1h-1zM24,29h1v1h-1zM25,29h1v1h-1zM27,29h1v1h-1zM29,29h1v1h-1zM30,29h1v1h-1zM2,30h1v1h-1zM3,30h1v1h-1zM4,30h1v1h-1zM5,30h1v1h-1zM6,30h1v1h-1zM7,30h1v1h-1zM8,30h1v1h-1zM10,30h1v1h-1zM11,30h1v1h-1zM12,30h1v1h-1zM13,30h1v1h-1zM16,30h1v1h-1zM17,30h1v1h-1zM18,30h1v1h-1zM19,30h1v1h-1zM20,30h1v1h-1zM22,30h1v1h-1zM23,30h1v1h-1zM24,30h1v1h-1zM26,30h1v1h-1zM28,30h1v1h-1zM29,30h1v1h-1z"/></svg>)rawliteral";
+
+const char JOIN_QR_SVG[] PROGMEM = R"rawliteral(<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 29 29" width="136" height="136" style="background:#fff;border-radius:8px;shape-rendering:crispEdges"><path fill="#000" d="M2,2h1v1h-1zM3,2h1v1h-1zM4,2h1v1h-1zM5,2h1v1h-1zM6,2h1v1h-1zM7,2h1v1h-1zM8,2h1v1h-1zM13,2h1v1h-1zM14,2h1v1h-1zM15,2h1v1h-1zM18,2h1v1h-1zM20,2h1v1h-1zM21,2h1v1h-1zM22,2h1v1h-1zM23,2h1v1h-1zM24,2h1v1h-1zM25,2h1v1h-1zM26,2h1v1h-1zM2,3h1v1h-1zM8,3h1v1h-1zM11,3h1v1h-1zM12,3h1v1h-1zM20,3h1v1h-1zM26,3h1v1h-1zM2,4h1v1h-1zM4,4h1v1h-1zM5,4h1v1h-1zM6,4h1v1h-1zM8,4h1v1h-1zM14,4h1v1h-1zM16,4h1v1h-1zM18,4h1v1h-1zM20,4h1v1h-1zM22,4h1v1h-1zM23,4h1v1h-1zM24,4h1v1h-1zM26,4h1v1h-1zM2,5h1v1h-1zM4,5h1v1h-1zM5,5h1v1h-1zM6,5h1v1h-1zM8,5h1v1h-1zM10,5h1v1h-1zM14,5h1v1h-1zM15,5h1v1h-1zM16,5h1v1h-1zM17,5h1v1h-1zM18,5h1v1h-1zM20,5h1v1h-1zM22,5h1v1h-1zM23,5h1v1h-1zM24,5h1v1h-1zM26,5h1v1h-1zM2,6h1v1h-1zM4,6h1v1h-1zM5,6h1v1h-1zM6,6h1v1h-1zM8,6h1v1h-1zM10,6h1v1h-1zM11,6h1v1h-1zM15,6h1v1h-1zM20,6h1v1h-1zM22,6h1v1h-1zM23,6h1v1h-1zM24,6h1v1h-1zM26,6h1v1h-1zM2,7h1v1h-1zM8,7h1v1h-1zM13,7h1v1h-1zM14,7h1v1h-1zM15,7h1v1h-1zM16,7h1v1h-1zM20,7h1v1h-1zM26,7h1v1h-1zM2,8h1v1h-1zM3,8h1v1h-1zM4,8h1v1h-1zM5,8h1v1h-1zM6,8h1v1h-1zM7,8h1v1h-1zM8,8h1v1h-1zM10,8h1v1h-1zM12,8h1v1h-1zM14,8h1v1h-1zM16,8h1v1h-1zM18,8h1v1h-1zM20,8h1v1h-1zM21,8h1v1h-1zM22,8h1v1h-1zM23,8h1v1h-1zM24,8h1v1h-1zM25,8h1v1h-1zM26,8h1v1h-1zM12,9h1v1h-1zM13,9h1v1h-1zM16,9h1v1h-1zM18,9h1v1h-1zM2,10h1v1h-1zM3,10h1v1h-1zM7,10h1v1h-1zM8,10h1v1h-1zM9,10h1v1h-1zM11,10h1v1h-1zM13,10h1v1h-1zM15,10h1v1h-1zM16,10h1v1h-1zM17,10h1v1h-1zM18,10h1v1h-1zM22,10h1v1h-1zM23,10h1v1h-1zM2,11h1v1h-1zM4,11h1v1h-1zM6,11h1v1h-1zM9,11h1v1h-1zM11,11h1v1h-1zM14,11h1v1h-1zM15,11h1v1h-1zM16,11h1v1h-1zM17,11h1v1h-1zM18,11h1v1h-1zM19,11h1v1h-1zM22,11h1v1h-1zM23,11h1v1h-1zM24,11h1v1h-1zM25,11h1v1h-1zM3,12h1v1h-1zM6,12h1v1h-1zM8,12h1v1h-1zM10,12h1v1h-1zM12,12h1v1h-1zM15,12h1v1h-1zM17,12h1v1h-1zM20,12h1v1h-1zM21,12h1v1h-1zM23,12h1v1h-1zM25,12h1v1h-1zM26,12h1v1h-1zM2,13h1v1h-1zM4,13h1v1h-1zM5,13h1v1h-1zM7,13h1v1h-1zM9,13h1v1h-1zM10,13h1v1h-1zM11,13h1v1h-1zM14,13h1v1h-1zM17,13h1v1h-1zM18,13h1v1h-1zM22,13h1v1h-1zM23,13h1v1h-1zM26,13h1v1h-1zM2,14h1v1h-1zM8,14h1v1h-1zM11,14h1v1h-1zM13,14h1v1h-1zM14,14h1v1h-1zM18,14h1v1h-1zM19,14h1v1h-1zM20,14h1v1h-1zM26,14h1v1h-1zM2,15h1v1h-1zM3,15h1v1h-1zM6,15h1v1h-1zM7,15h1v1h-1zM10,15h1v1h-1zM11,15h1v1h-1zM15,15h1v1h-1zM17,15h1v1h-1zM25,15h1v1h-1zM2,16h1v1h-1zM6,16h1v1h-1zM7,16h1v1h-1zM8,16h1v1h-1zM9,16h1v1h-1zM13,16h1v1h-1zM14,16h1v1h-1zM15,16h1v1h-1zM16,16h1v1h-1zM17,16h1v1h-1zM19,16h1v1h-1zM21,16h1v1h-1zM23,16h1v1h-1zM25,16h1v1h-1zM26,16h1v1h-1zM2,17h1v1h-1zM4,17h1v1h-1zM9,17h1v1h-1zM10,17h1v1h-1zM11,17h1v1h-1zM12,17h1v1h-1zM13,17h1v1h-1zM18,17h1v1h-1zM22,17h1v1h-1zM24,17h1v1h-1zM26,17h1v1h-1zM2,18h1v1h-1zM4,18h1v1h-1zM7,18h1v1h-1zM8,18h1v1h-1zM10,18h1v1h-1zM11,18h1v1h-1zM13,18h1v1h-1zM15,18h1v1h-1zM16,18h1v1h-1zM18,18h1v1h-1zM19,18h1v1h-1zM20,18h1v1h-1zM21,18h1v1h-1zM22,18h1v1h-1zM24,18h1v1h-1zM10,19h1v1h-1zM14,19h1v1h-1zM15,19h1v1h-1zM17,19h1v1h-1zM18,19h1v1h-1zM22,19h1v1h-1zM24,19h1v1h-1zM2,20h1v1h-1zM3,20h1v1h-1zM4,20h1v1h-1zM5,20h1v1h-1zM6,20h1v1h-1zM7,20h1v1h-1zM8,20h1v1h-1zM10,20h1v1h-1zM13,20h1v1h-1zM15,20h1v1h-1zM16,20h1v1h-1zM18,20h1v1h-1zM20,20h1v1h-1zM22,20h1v1h-1zM23,20h1v1h-1zM26,20h1v1h-1zM2,21h1v1h-1zM8,21h1v1h-1zM10,21h1v1h-1zM14,21h1v1h-1zM16,21h1v1h-1zM18,21h1v1h-1zM22,21h1v1h-1zM25,21h1v1h-1zM2,22h1v1h-1zM4,22h1v1h-1zM5,22h1v1h-1zM6,22h1v1h-1zM8,22h1v1h-1zM12,22h1v1h-1zM14,22h1v1h-1zM15,22h1v1h-1zM16,22h1v1h-1zM17,22h1v1h-1zM18,22h1v1h-1zM19,22h1v1h-1zM20,22h1v1h-1zM21,22h1v1h-1zM22,22h1v1h-1zM23,22h1v1h-1zM24,22h1v1h-1zM25,22h1v1h-1zM26,22h1v1h-1zM2,23h1v1h-1zM4,23h1v1h-1zM5,23h1v1h-1zM6,23h1v1h-1zM8,23h1v1h-1zM15,23h1v1h-1zM16,23h1v1h-1zM20,23h1v1h-1zM21,23h1v1h-1zM23,23h1v1h-1zM25,23h1v1h-1zM26,23h1v1h-1zM2,24h1v1h-1zM4,24h1v1h-1zM5,24h1v1h-1zM6,24h1v1h-1zM8,24h1v1h-1zM11,24h1v1h-1zM13,24h1v1h-1zM14,24h1v1h-1zM15,24h1v1h-1zM16,24h1v1h-1zM19,24h1v1h-1zM24,24h1v1h-1zM26,24h1v1h-1zM2,25h1v1h-1zM8,25h1v1h-1zM10,25h1v1h-1zM13,25h1v1h-1zM17,25h1v1h-1zM18,25h1v1h-1zM20,25h1v1h-1zM21,25h1v1h-1zM22,25h1v1h-1zM26,25h1v1h-1zM2,26h1v1h-1zM3,26h1v1h-1zM4,26h1v1h-1zM5,26h1v1h-1zM6,26h1v1h-1zM7,26h1v1h-1zM8,26h1v1h-1zM10,26h1v1h-1zM11,26h1v1h-1zM14,26h1v1h-1zM15,26h1v1h-1zM16,26h1v1h-1zM17,26h1v1h-1zM18,26h1v1h-1zM20,26h1v1h-1zM23,26h1v1h-1zM26,26h1v1h-1z"/></svg>)rawliteral";
+
+const char JOIN_PAGE_HTML[] PROGMEM = R"rawliteral(
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Join RogueEye Gateway</title>
+<style>
+body{font-family:system-ui,-apple-system,sans-serif;background:#0b1120;color:#e2e8f0;margin:0;padding:18px}
+.wrap{max-width:540px;margin:0 auto}
+.card{background:#111827;border:1px solid #1f2937;border-radius:14px;padding:18px;margin-bottom:14px}
+h1{font-size:21px;margin:0 0 6px} h2{font-size:15px;margin:0 0 8px;color:#93c5fd}
+.pill{display:inline-block;padding:4px 10px;border-radius:999px;font-size:12px;font-weight:700;background:#1e293b;color:#38bdf8}
+input,button{width:100%;padding:11px 12px;border-radius:10px;border:1px solid #334155;background:#020617;color:#f8fafc;font-size:15px;box-sizing:border-box;margin-top:8px}
+button{background:#10b981;border-color:#10b981;color:#052e16;font-weight:700;cursor:pointer}
+.qrbox{display:flex;gap:14px;align-items:center;flex-wrap:wrap;margin-top:10px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="card">
+    <div class="pill" id="slotPill">Checking 8-client gateway...</div>
+    <h1 style="margin-top:8px">Welcome to RogueEye</h1>
+    <div id="gwInfo" style="color:#94a3b8;font-size:13px">Loading protection status...</div>
+  </div>
+  <div class="card">
+    <h2>1. Register This Device Name</h2>
+    <div style="font-size:13px;color:#94a3b8">Give your laptop or phone a friendly name so it appears clearly on the RogueEye Monitor (saved for future visits).</div>
+    <input id="devName" placeholder="e.g. Tharun's Pixel / Lab Laptop-2">
+    <button onclick="saveMyName()">Register This Device</button>
+    <div id="saveMsg" style="font-size:13px;color:#34d399;margin-top:8px"></div>
+  </div>
+  <div class="card">
+    <h2>2. Share With Up to 8 Devices (Scan QR)</h2>
+    <div class="qrbox">
+      <div id="wifiQr">__WIFI_QR__</div>
+      <div style="flex:1;min-width:170px;font-size:13px;color:#cbd5e1">
+        <b>Scan to Auto-Join Wi-Fi</b><br>
+        SSID: <code>RogueEye-Gateway</code><br>
+        Pass: <code>RogueEye123</code><br>
+        Portal: <a href="/" style="color:#38bdf8">http://192.168.4.1/</a>
+      </div>
+    </div>
+  </div>
+</div>
+<script>
+const loadJoin = async () => {
+  const st = await fetch('/api/status').then(r=>r.json());
+  document.getElementById('slotPill').innerText = `${st.clients || 0} / 8 Devices Connected · ${st.naptActive ? 'NAPT SAFE ON' : 'GUARD LOCKED'}`;
+  document.getElementById('gwInfo').innerText = st.naptActive
+    ? `Protected internet active via ${st.upstreamSsid} [${st.upstreamBssid}].`
+    : 'Connected safely to gateway. Internet unlocks when a trusted Rule-Book AP is verified.';
+};
+window.saveMyName = async () => {
+  const nm = document.getElementById('devName').value.trim();
+  if (!nm) return;
+  const r = await fetch('/api/client-name?name=' + encodeURIComponent(nm), { method: 'POST' });
+  const d = await r.json();
+  document.getElementById('saveMsg').innerText = d.status === 'OK'
+    ? `Registered as "${d.name}" (${d.mac} @ ${d.ip})`
+    : (d.error || 'Could not match client IP');
+  loadJoin();
+};
+loadJoin(); setInterval(loadJoin, 4000);
+</script>
+</body>
+</html>
+)rawliteral";
 
 const char GATEWAY_PORTAL_HTML[] PROGMEM = R"rawliteral(
 <!DOCTYPE html>
@@ -1368,8 +1525,17 @@ th,td{padding:7px 8px;border-bottom:1px solid #1f2937;text-align:left}
   </div>
   <div class="card">
     <h2>Connected Devices on RogueEye-Gateway (Up to 8 Laptops &amp; Phones)</h2>
-    <div style="font-size:12.5px;color:#94a3b8">Connect any laptop or phone to <b>RogueEye-Gateway</b> (password <code>RogueEye123</code>) to protect it behind this gateway.</div>
-    <table><thead><tr><th>#</th><th>Device MAC</th><th>Assigned IP</th><th>Wi-Fi RSSI</th><th>Session</th><th>Protection</th></tr></thead>
+    <div style="display:flex;gap:14px;flex-wrap:wrap;align-items:center;margin-bottom:8px">
+      <div style="display:flex;gap:10px;align-items:center;background:#020617;border:1px solid #1f2937;border-radius:10px;padding:8px">
+        __WIFI_QR__
+        <div style="font-size:12px;color:#cbd5e1"><b>1. Wi-Fi Auto-Join QR</b><br>SSID: <code>RogueEye-Gateway</code><br>Pass: <code>RogueEye123</code></div>
+      </div>
+      <div style="display:flex;gap:10px;align-items:center;background:#020617;border:1px solid #1f2937;border-radius:10px;padding:8px">
+        __JOIN_QR__
+        <div style="font-size:12px;color:#cbd5e1"><b>2. 1-Tap Name &amp; Join</b><br>Open <a href="/join" style="color:#38bdf8">192.168.4.1/join</a><br>Auto-registers client</div>
+      </div>
+    </div>
+    <table><thead><tr><th>#</th><th>Device Name</th><th>MAC</th><th>Assigned IP</th><th>RSSI</th><th>Session</th><th>Protection</th></tr></thead>
     <tbody id="clientTbl"></tbody></table>
   </div>
   <div class="card">
@@ -1405,7 +1571,7 @@ const refresh = async () => {
   document.getElementById('demoStatus').innerText=st.demoThreatActive?'DEMO ACTIVE: 4 simulated Evil Twin/rogue endpoints injected & dodged!':'Demo idle';
   document.getElementById('l0').innerText=st.lcdLine1||'';
   document.getElementById('l1').innerText=st.lcdLine2||'';
-  document.getElementById('clientTbl').innerHTML=cl.length?cl.map((c,i)=>`<tr><td>${i+1}</td><td><code>${esc(c.mac)}</code></td><td><code>${esc(c.ip)}</code></td><td>${c.rssi} dBm</td><td>${c.connectedSec}s</td><td class="${st.naptActive?'ok':'bad'}">${st.naptActive?'NAPT Protected':'Locked Safe'}</td></tr>`).join(''):'<tr><td colspan="6" style="color:#94a3b8">No clients detected yet.</td></tr>';
+  document.getElementById('clientTbl').innerHTML=cl.length?cl.map((c,i)=>`<tr><td>${i+1}</td><td><b>${esc(c.name||('Device-'+(i+1)))}</b></td><td><code>${esc(c.mac)}</code></td><td><code>${esc(c.ip)}</code></td><td>${c.rssi} dBm</td><td>${c.connectedSec}s</td><td class="${st.naptActive?'ok':'bad'}">${st.naptActive?'NAPT Protected':'Locked Safe'}</td></tr>`).join(''):'<tr><td colspan="7" style="color:#94a3b8">No clients detected yet.</td></tr>';
   document.getElementById('scanTbl').innerHTML=sc.map((a,i)=>`<tr><td><b>${esc(a.ssid)}</b></td><td><code>${esc(a.bssid)}</code></td><td>${a.rssi} dBm</td><td>${a.channel}</td><td>${a.aiRisk}/100</td><td class="${a.classification==='SAFE_TRUSTED'?'ok':'bad'}">${esc(a.classification)}</td><td><button onclick="trustAp(${i})">${a.classification==='SAFE_TRUSTED'?'Set Password':'Trust'}</button></td></tr>`).join('');
   document.getElementById('ruleTbl').innerHTML=rl.map((r,i)=>`<tr><td><b>${esc(r.ssid)}</b></td><td><code>${esc(r.bssid)}</code></td><td>${esc(r.expectedEnc)}</td><td>${r.maxAiRisk}</td><td>${r.hasPassphrase?'Saved':'None'}</td><td><button class="danger" onclick="delRule(${i})">Del</button></td></tr>`).join('');
 };
@@ -1437,7 +1603,38 @@ refresh();setInterval(refresh,3500);
 
 void setupPortalWebServer() {
     portalServer.on("/", HTTP_GET, []() {
-        portalServer.send_P(200, "text/html", GATEWAY_PORTAL_HTML);
+        String html = FPSTR(GATEWAY_PORTAL_HTML);
+        html.replace("__WIFI_QR__", FPSTR(WIFI_QR_SVG));
+        html.replace("__JOIN_QR__", FPSTR(JOIN_QR_SVG));
+        portalServer.send(200, "text/html", html);
+    });
+    portalServer.on("/join", HTTP_GET, []() {
+        String html = FPSTR(JOIN_PAGE_HTML);
+        html.replace("__WIFI_QR__", FPSTR(WIFI_QR_SVG));
+        portalServer.send(200, "text/html", html);
+    });
+    portalServer.on("/api/client-name", HTTP_POST, []() {
+        sendCorsHeaders();
+        refreshConnectedClients();
+        String name = portalServer.arg("name");
+        String mac = normalizeMac(portalServer.arg("mac"));
+        String remoteIp = portalServer.client().remoteIP().toString();
+        if (mac.length() != 17) {
+            for (int i = 0; i < connectedClientCount; i++) {
+                if (connectedClients[i].ip == remoteIp) {
+                    mac = connectedClients[i].mac;
+                    break;
+                }
+            }
+        }
+        if (mac.length() != 17 || name.length() == 0) {
+            portalServer.send(400, "application/json", "{\"error\":\"Name required (or connect directly to 192.168.4.1)\"}");
+            return;
+        }
+        saveClientName(mac, name);
+        emitGatewayStatus();
+        portalServer.send(200, "application/json",
+                "{\"status\":\"OK\",\"mac\":\"" + jsonEscape(mac) + "\",\"ip\":\"" + jsonEscape(remoteIp) + "\",\"name\":\"" + jsonEscape(lookupClientName(mac, 0)) + "\"}");
     });
     portalServer.on("/api/status", HTTP_GET, []() {
         sendCorsHeaders();
@@ -1532,6 +1729,7 @@ void setup() {
     writeLcdLines(0, "RogueEye GW", "Loading Rules...", true);
 
     loadRulesFromNvs();
+    loadClientNamesFromNvs();
     Serial.println("[RULES] Loaded " + String(ruleCount) + " trusted rule(s) from NVS.");
 
     WiFi.persistent(false);

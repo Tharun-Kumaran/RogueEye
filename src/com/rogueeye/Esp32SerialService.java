@@ -466,6 +466,7 @@ public class Esp32SerialService {
                     row.put("mac", parts[0].trim());
                     row.put("ip", parts[1].trim());
                     row.put("rssi", parseIntSafe(parts[2], -50));
+                    row.put("name", parts.length >= 4 && !parts[3].isBlank() ? parts[3].trim() : ("Device-" + (list.size() + 1)));
                     list.add(row);
                 }
             }
